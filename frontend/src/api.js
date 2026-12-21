@@ -1,4 +1,4 @@
-const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
+const API_BASE = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
 
 async function request(path, options = {}, getToken = null) {
   let token = null
@@ -21,9 +21,10 @@ async function request(path, options = {}, getToken = null) {
       },
     })
   } catch {
-    throw new Error(
-      'Could not reach the copilot server. Make sure the backend is running on port 8000.',
-    )
+    const hint = import.meta.env.DEV
+      ? 'Make sure the backend is running on port 8000.'
+      : 'Check the API URL and allowed frontend origin in the deployment settings.'
+    throw new Error(`Could not reach the copilot server. ${hint}`)
   }
 
   let data = null
@@ -42,6 +43,9 @@ async function request(path, options = {}, getToken = null) {
       message = detail.map((item) => item.msg).filter(Boolean).join(' ') || message
     }
     throw new Error(message)
+  }
+  if (data === null) {
+    throw new Error('The copilot server returned an unexpected response. Check the API URL.')
   }
   return data
 }
