@@ -12,6 +12,7 @@ Run it with:
     uv run uvicorn copilot.api:app --reload --port 8000
 """
 import os
+import tempfile
 import threading
 import uuid
 from collections import deque
@@ -73,8 +74,8 @@ class ApprovalRequest(BaseModel):
 def _allowed_origins() -> list[str]:
     """CORS origins for the dev frontend; `FRONTEND_ORIGINS` overrides them."""
     raw = os.getenv("FRONTEND_ORIGINS", "")
-    origins = [item.strip() for item in raw.split(",") if item.strip()]
-    return origins or list(_DEFAULT_FRONTEND_ORIGINS)
+    origins = [item.strip().rstrip("/") for item in raw.split(",")]
+    return [origin for origin in origins if origin] or list(_DEFAULT_FRONTEND_ORIGINS)
 
 
 def _mask_deep(value: Any) -> Any:
@@ -170,7 +171,7 @@ def _pending_actions(state: Any) -> list[dict[str, Any]]:
 def create_app(
     model: Any = None,
     store: Any = None,
-    log_path: str | Path = DEFAULT_LOG_PATH,
+    log_path: str | Path | None = None,
     static_dir: str | Path | None = None,
     token_verifier: Callable[[str], dict[str, Any]] | None = None,
     require_auth: bool | None = None,
@@ -182,7 +183,8 @@ def create_app(
             `copilot.config.get_model()` on the first chat request (never at
             import time and never for tests that pass the fake model, R29).
         store: `Store` shared by the chats; `None` builds one on first use.
-        log_path: JSON Lines log file written by the agent and API errors.
+        log_path: JSON Lines log file written by the agent and API errors;
+            defaults to instance-local scratch storage on Vercel.
         static_dir: built frontend folder to serve at `/`; `None` uses
             `frontend/dist` when it exists.
         token_verifier: optional bearer-token verifier injected by tests; when
@@ -190,6 +192,12 @@ def create_app(
         require_auth: explicitly turn bearer auth on or off; `None` enables it
             when `CLERK_ISSUER` is set or a `token_verifier` is passed.
     """
+    if log_path is None:
+        log_path = DEFAULT_LOG_PATH
+        if os.getenv("VERCEL") == "1":
+            # Vercel mounts the application bundle read-only.
+            log_path = Path(tempfile.gettempdir()) / DEFAULT_LOG_PATH
+
     if require_auth is None:
         require_auth = token_verifier is not None or bool(
             os.getenv("CLERK_ISSUER", "").strip()

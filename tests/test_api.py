@@ -77,6 +77,52 @@ class TestApiBasics:
         assert response.json() == {"status": "ok"}
         assert model.seen == []
 
+    def test_B12_cors_accepts_configured_origin_with_trailing_slash(
+        self, tmp_path, monkeypatch
+    ):
+        """A pasted frontend URL works for authenticated browser preflights."""
+        origin = "https://frontend.example"
+        monkeypatch.setenv("FRONTEND_ORIGINS", f" {origin}/, https://preview.example ")
+        client, _model, _store, _log = _client(tmp_path, [])
+        headers = {
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization, content-type",
+        }
+
+        preflight = client.options("/api/chat", headers=headers)
+        assert preflight.status_code == 200
+        assert preflight.headers["access-control-allow-origin"] == origin
+
+        headers["Origin"] = "https://other.example"
+        rejected = client.options("/api/chat", headers=headers)
+        assert rejected.status_code == 400
+        assert "access-control-allow-origin" not in rejected.headers
+
+    def test_vercel_chat_uses_writable_log_directory(self, tmp_path, monkeypatch):
+        """Chat writes its logs in the function's writable temporary directory."""
+        from fastapi.testclient import TestClient
+
+        from copilot import api
+        from copilot.store import Store
+        from tests.fakes import FakeChatModel
+
+        store = Store()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("VERCEL", "1")
+        scratch = tmp_path / "function-scratch"
+        monkeypatch.setattr("tempfile.gettempdir", lambda: str(scratch))
+        client = TestClient(
+            api.create_app(
+                model=FakeChatModel([text("Hello staff.")]), store=store, require_auth=False
+            )
+        )
+
+        response = client.post("/api/chat", json={"message": "Hello"})
+        assert response.json()["reply"] == "Hello staff."
+        assert _events(scratch / "logs" / "copilot.jsonl", "message_in")
+        assert client.get("/api/logs/summary").json()["messages_in"] == 1
+
     def test_B2_chat_returns_reply_tool_steps_and_thread_id(self, tmp_path):
         """B2: one chat message returns the reply, the tool steps it used and a thread id."""
         client, _model, _store, log_path = _client(
