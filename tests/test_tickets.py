@@ -317,6 +317,40 @@ def test_T7_second_handover_without_order_uses_same_reason(desk):
     assert "Call me again" in desk.get(first["ticket_id"])["internal_note"]
 
 
+def test_T7_T8_existing_order_ticket_can_be_approved_for_refund(desk):
+    """T7/T8: keep one ticket for the order and retain the item staff must review."""
+    with_refund = {"sku": "G-201", "amount": 2350, "refund_reason": "damaged"}
+    existing = desk.create(
+        "C-101", "asked_for_human", "Please help with my order", order_id="QB-1001"
+    )
+    refund = desk.create(
+        "C-101", "refund_review", "Refund requested", order_id="QB-1001", refund=with_refund
+    )
+    ticket_id = existing["ticket_id"]
+    assert refund == {"ok": True, "ticket_id": ticket_id, "status": "open", "existing": True}
+    assert desk.get(ticket_id)["priority"] == "high"
+    assert len(desk.open_tickets()) == 1
+    assert approve_refund_ticket(desk, Store(), ticket_id)["amount"] == 2350
+
+
+def test_X3_live_store_reads_refunds_from_another_connection(tmp_path):
+    """R13/R14: the web process sees staff refunds and keeps the same ID sequence."""
+    path = tmp_path / "quickbasket.db"
+    web_store = Store(db_path=path)
+    staff_store = Store(db_path=path)
+    try:
+        first = staff_store.issue_refund("QB-1001", "F-102", "damaged")
+        assert first["refund_id"] == "RF-0001"
+        assert web_store.check_refund("QB-1001", "f-102", "damaged")["eligible"] is False
+        assert web_store.issue_refund("QB-1001", "F-102", "damaged")["ok"] is False
+        second = web_store.issue_refund("QB-1001", "G-201", "damaged")
+        assert second["refund_id"] == "RF-0002"
+        assert staff_store.list_refunds() == web_store.list_refunds()
+    finally:
+        staff_store.close()
+        web_store.close()
+
+
 def test_T10_for_customer_shows_only_own_tickets_and_five_fields(desk):
     """T10: customers see only ticket_id, status, summary, order_id, staff_reply."""
     own = desk.create("C-101", "not_found", "My ticket", order_id="QB-1001")

@@ -5,7 +5,7 @@ Phase 2 adds the customer website API: login with customer ID and last 4
 phone digits, customer chat, logout, health and "my tickets". Guardrails,
 masking and money rules stay in `customer_agent.py`, `tickets.py`, `safety.py`
 and `store.py`; this module only connects HTTP to them. Models, embeddings,
-Qdrant and SQLite are built lazily through the settings or injected as fakes
+Pinecone and SQLite are built lazily through the settings or injected as fakes
 (tests never need a key or the network).
 
 Run the Phase 2 backend with:
@@ -270,7 +270,7 @@ def create_app(
         store: `Store` shared by the chats; `None` builds one with `DB_PATH`.
         desk: `TicketDesk` for customer tickets; `None` opens `DB_PATH`.
         search: `HelpSearch` for the help center; `None` builds one from the
-            embedding and Qdrant settings on first customer chat.
+            embedding and Pinecone settings on first customer chat.
         customers: customer dict from `load_customers`; `None` loads the file.
         log_path: JSON Lines log file written by the agents and API;
             defaults to `logs/copilot.jsonl` (scratch storage on Vercel).
@@ -388,10 +388,10 @@ def create_app(
     def ensure_search() -> Any:
         """Return the help search, building it from the RAG settings on first use."""
         if runtime["search"] is None:
-            from copilot.config import get_embeddings, get_vector_client
+            from copilot.config import get_embeddings, get_help_namespace, get_vector_client
             from copilot.knowledge import HelpSearch
 
-            collection = os.getenv("QDRANT_COLLECTION", "").strip() or "quickbasket_help"
+            collection = get_help_namespace()
             raw_min = os.getenv("MIN_SCORE", "").strip()
             try:
                 min_score = float(raw_min) if raw_min else 0.6

@@ -29,7 +29,43 @@ STORE_TODAY=2026-12-21
 REQUESTS_PER_MINUTE=6
 ```
 
-### Web app (FastAPI + React)
+### Phase 2 customer assistant
+
+From this folder, run `uv sync --locked` and populate the backend `.env` from
+`.env.example`. Customer chat needs both the Gemini and Pinecone settings.
+
+Create a [Pinecone serverless index](https://docs.pinecone.io/guides/indexes/create-an-index) for dense vectors with the cosine metric. Set the index dimension to match `EMBEDDING_DIM` (768 by default). Configure `PINECONE_API_KEY`, `PINECONE_INDEX`, `PINECONE_NAMESPACE`, `EMBEDDING_MODEL`, and `EMBEDDING_DIM` in the backend environment using `.env.example`.
+
+From the backend project folder, verify the connection and load the help pages:
+
+```powershell
+uv run python -m copilot.config rag
+uv run python -m copilot.cli rebuild-index
+```
+
+Run the rebuild again when pages in `data/help` change. Search reads the latest published revision, and Pinecone retains earlier revisions in the configured namespace. For a hosted backend, use the same Pinecone index and namespace as the rebuild command. Keep the Pinecone key in the backend environment.
+
+Start the API with `uv run uvicorn copilot.api:create_app --factory --port 8000`.
+In a second terminal, run `cd web`, `npm.cmd ci` and `npm.cmd run dev`, then
+open http://localhost:3000. Use a sample customer ID and the last four digits
+of its phone number from `data/customers.json`.
+
+Run the staff desk from the backend folder so it uses the same SQLite file:
+
+```powershell
+uv run python -m copilot.cli staff tickets
+uv run python -m copilot.cli staff ticket T-0001
+uv run python -m copilot.cli staff reply T-0001 "Your rider is on the way"
+uv run python -m copilot.cli staff status T-0001 resolved
+uv run python -m copilot.cli staff approve T-0001
+uv run python -m copilot.cli staff reject T-0001 "Refund window has passed"
+```
+
+Run `uv run python -m evals.run_phase2` after building the index. This uses
+the configured live services and writes scores and reply excerpts to
+`evals/results_phase2.md`.
+
+### Staff web app (FastAPI + React)
 
 ```powershell
 # Terminal 1 - backend API on http://127.0.0.1:8000
@@ -50,7 +86,7 @@ Single-service option: build the frontend once with `cd frontend` then `cmd /c "
 The web UI can require staff sign-in with [Clerk](https://clerk.com). Set both sides together:
 
 - **Frontend build env:** `VITE_CLERK_PUBLISHABLE_KEY=pk_test_...` (or `pk_live_...`) in `frontend/.env.local` for local development, or in your static host's build settings. This key is public and safe to expose; never put `GOOGLE_API_KEY` there.
-- **Backend env:** `CLERK_ISSUER=https://your-app.clerk.accounts.dev` (the Clerk Frontend API URL from the dashboard, no trailing slash). This turns on bearer-token checks for every `/api` route except `/api/health`. No Clerk secret key is needed.
+- **Backend env:** `CLERK_ISSUER=https://your-app.clerk.accounts.dev` (the Clerk Frontend API URL from the dashboard, no trailing slash). This turns on bearer-token checks for staff API routes. No Clerk secret key is needed.
 - Create the Clerk application, enable the sign-in methods you want, and restrict sign-ups or invite staff only. Clerk authenticates users; it does not decide which authenticated users are allowed, so do not leave public sign-up open for a staff tool.
 - **Single-service Docker:** build with `--build-arg VITE_CLERK_PUBLISHABLE_KEY=pk_...`; set `CLERK_ISSUER` in the runtime environment.
 
@@ -60,7 +96,7 @@ To deploy the frontend separately, set `VITE_API_URL=https://your-backend.exampl
 
 ### Deployment
 
-The API has no login unless you configure Clerk sign-in above. Anyone who can reach an unprotected API can view staff data and approve refunds. For a public deployment, enable Clerk or deploy only behind an authenticated access gateway or on a private network; CORS is not access control. Clerk is authentication, not authorization: restrict sign-ups or invite staff only. The store, chat history, and pending approvals are held in process memory and are lost on restart; use a single instance and one worker. Local log files may also be lost when the host restarts. This is a demo, not a durable production store.
+For public deployments, protect the staff API with invite-only Clerk sign-in or an authenticated access gateway. Customer and staff tickets and refunds use SQLite. Keep `DB_PATH` on a persistent volume and point the staff CLI at the same database. Run one instance with one worker because sessions, chat history and pending staff approvals live in process memory. Keep logs on a persistent volume if you need them after a restart.
 
 For a single-service deployment, build the included Dockerfile. Set `GOOGLE_API_KEY`, `MODEL`, `STORE_TODAY`, and optionally `REQUESTS_PER_MINUTE` in the hosting provider's environment settings. To enable Clerk, also set `CLERK_ISSUER` and build with `--build-arg VITE_CLERK_PUBLISHABLE_KEY=pk_...`. The container listens on the provider's `PORT` (default 8000), serves the built frontend, and exposes `/api/health` as a health check. Do not put secrets in the image or frontend settings.
 
@@ -79,11 +115,16 @@ uv run python -m copilot.cli logs --last 20  # last 20 log lines, readable
 
 ## API endpoints
 
-- `POST /api/chat` with `{ "message": "...", "thread_id": null }` -> reply, tool steps, thread id and any pending refund approval.
+Customer routes use the token returned by `POST /api/login` with
+`{"customer_id":"C-101","last4":"4567"}`. Send it as an
+`Authorization: Bearer <token>` header to `POST /api/chat` with
+`{"chat_id":"chat-1","message":"..."}`, `GET /api/tickets` and `POST /api/logout`.
+
+- Staff `POST /api/chat` with `{ "message": "...", "thread_id": null }` -> reply, tool steps, thread id and any pending refund approval.
 - `POST /api/chat/{thread_id}/approval` with `{ "decisions": [{ "type": "approve" }] }` (or `reject` with a `message` reason) -> resumes the pause.
 - `GET /api/health`, `GET /api/logs/summary`, `GET /api/logs/recent?last=20`, `GET /api/staff/overview`.
 
-When `CLERK_ISSUER` is set, every API route except `/api/health` requires `Authorization: Bearer <Clerk session token>`.
+When `CLERK_ISSUER` is set, staff routes require `Authorization: Bearer <Clerk session token>`.
 
 ## How to run the tests
 

@@ -1,21 +1,22 @@
 """Tests for Feature 4, the help center knowledge base (K1-K8).
 
-All tests run offline with `fake_embeddings()` and `memory_qdrant()`; the
-real Gemini embeddings and Qdrant Cloud are only used by the evals.
+All tests run offline with `fake_embeddings()` and `memory_pinecone()`; the
+real Gemini embeddings and Pinecone Cloud are only used by the evals.
 """
 import pytest
 from langchain_core.documents import Document
 
 from copilot.knowledge import HelpSearch, build_index, load_help_pages, split_pages
-from tests.fakes import fake_embeddings, memory_qdrant
+from tests.fakes import fake_embeddings, memory_pinecone
 
-_COLLECTION = "quickbasket_help"
+_NAMESPACE = "quickbasket_help"
+_ACTIVE_RECORD = "quickbasket-help-active"
 
 
 @pytest.fixture
 def indexed():
-    """Build the real help pages into an in-memory Qdrant with fake embeddings."""
-    client = memory_qdrant()
+    """Build the real help pages into an Pinecone HTTP fake with fake embeddings."""
+    client = memory_pinecone()
     embeddings = fake_embeddings()
     result = build_index(client, embeddings)
     try:
@@ -95,42 +96,90 @@ def test_K2_long_section_is_split_with_overlap_and_stays_under_max_chars():
     assert short_chunks[0].page_content == "Short body."
 
 
-def test_K3_K4_build_index_stores_all_chunks_in_named_collection(indexed):
-    """K3/K4: build_index stores every chunk with the embedding size in its collection."""
-    client, _embeddings, result = indexed
+def test_K3_K4_build_index_stores_all_chunks_in_named_namespace(indexed):
+    """K3/K4: every help chunk is upserted with a vector and source metadata."""
+    client, embeddings, result = indexed
     chunks = split_pages(load_help_pages())
 
     assert result == {"pages": 20, "chunks": len(chunks)}
-    info = client.get_collection(_COLLECTION)
-    assert info.config.params.vectors.size == 64
-    assert client.count(_COLLECTION).count == len(chunks)
+    records = client.records[_NAMESPACE]
+    revision = records[_ACTIVE_RECORD]["metadata"]["active_revision"]
+    stored = [record for record_id, record in records.items() if record_id != _ACTIVE_RECORD]
+    assert len(stored) == len(chunks)
+    for chunk, record in zip(chunks, stored, strict=True):
+        assert len(record["values"]) == 64
+        assert record["values"] == embeddings.embed_query(chunk.page_content)
+        assert record["metadata"] == {
+            **chunk.metadata, "text": chunk.page_content, "help_revision": revision,
+        }
 
 
-def test_K4_build_index_uses_the_collection_name_it_is_given():
-    """K4: the collection name comes from the caller (the QDRANT_COLLECTION setting)."""
-    client = memory_qdrant()
-    try:
-        result = build_index(client, fake_embeddings(), collection="custom_help")
+def test_K4_build_index_uses_the_namespace_it_is_given(indexed):
+    """K4: searches in different namespaces see only their own help articles."""
+    client, embeddings, _result = indexed
+    custom = "custom_help"
+    result = build_index(client, embeddings, collection=custom)
 
-        assert result["pages"] == 20
-        assert client.collection_exists("custom_help")
-        assert not client.collection_exists(_COLLECTION)
-    finally:
-        client.close()
+    assert result["pages"] == 20
+    assert set(client.records) == {_NAMESPACE, custom}
+    target = split_pages(load_help_pages())[0].page_content
+    found = HelpSearch(client, embeddings, collection=custom).search(target)
+    assert found["results"][0]["text"] == target
 
 
-def test_K5_rebuild_twice_gives_same_counts_and_no_duplicates():
-    """K5: rebuilding deletes and recreates the collection, so nothing is duplicated."""
-    client = memory_qdrant()
+def test_K5_rebuild_twice_gives_same_counts_and_no_duplicates(indexed):
+    """K5: rebuilding the same corpus leaves record IDs and counts stable."""
+    client, embeddings, first = indexed
+    first_ids = set(client.records[_NAMESPACE])
+    second = build_index(client, embeddings)
+
+    assert first == second
+    assert len(first_ids) == first["chunks"] + 1
+    assert set(client.records[_NAMESPACE]) == first_ids
+
+
+def test_K5_failed_multi_batch_rebuild_preserves_the_published_articles(
+    tmp_path, monkeypatch
+):
+    """K5: partial uploads stay hidden, and a retry publishes only the new revision."""
+    original = "Orders placed before noon ship the same day."
+    replacement = "Pickup orders are ready after the confirmation text."
+    page = tmp_path / "delivery.md"
+    page.write_text(f"# Delivery\n\n## Dispatch\n{original}", encoding="utf-8")
+    client = memory_pinecone()
     embeddings = fake_embeddings()
+    search = HelpSearch(client, embeddings, min_score=0.99)
     try:
-        first = build_index(client, embeddings)
-        first_count = client.count(_COLLECTION).count
-        second = build_index(client, embeddings)
-        second_count = client.count(_COLLECTION).count
+        build_index(client, embeddings, folder=tmp_path)
+        original_marker = client.records[_NAMESPACE][_ACTIVE_RECORD]["metadata"].copy()
+        sections = [f"## Pickup\n{replacement}"] + [
+            f"## Pickup rule {index}\nPick up at counter {index}."
+            for index in range(70)
+        ]
+        page.write_text("# Pickup\n\n" + "\n\n".join(sections), encoding="utf-8")
+        upsert = client.upsert
+        attempts = 0
 
-        assert first == second
-        assert first_count == second_count == first["chunks"]
+        def fail_after_first_batch(namespace, records):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                client.fail_next("/vectors/upsert")
+            return upsert(namespace, records)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "upsert", fail_after_first_batch)
+            with pytest.raises(RuntimeError, match="503"):
+                build_index(client, embeddings, folder=tmp_path)
+
+        assert attempts == 2
+        assert client.records[_NAMESPACE][_ACTIVE_RECORD]["metadata"] == original_marker
+        assert search.search(original)["results"][0]["text"] == original
+        assert search.search(replacement) == {"found": False, "results": [], "error": None}
+
+        assert build_index(client, embeddings, folder=tmp_path) == {"pages": 1, "chunks": 71}
+        assert search.search(replacement)["results"][0]["text"] == replacement
+        assert search.search(original) == {"found": False, "results": [], "error": None}
     finally:
         client.close()
 
@@ -174,26 +223,23 @@ def test_K7_search_below_min_score_is_not_found(indexed):
     assert strict["error"] is None
 
 
-def test_K8_search_when_qdrant_is_unreachable_returns_error_not_crash():
-    """K8: an unreachable Qdrant gives found False and a clear error, never an exception."""
-    class BrokenClient:
-        """Qdrant stand-in that fails every call like an offline server."""
-
-        def __getattr__(self, _name):
-            def fail(*_args, **_kwargs):
-                raise ConnectionError("Qdrant is offline")
-            return fail
-
-    result = HelpSearch(BrokenClient(), fake_embeddings()).search("delivery fee")
+def test_K8_search_when_pinecone_is_unreachable_returns_error_not_crash():
+    """K8: an unreachable Pinecone gives found False and a clear error, never an exception."""
+    client = memory_pinecone()
+    client.fail_next("/indexes/quickbasket-help")
+    try:
+        result = HelpSearch(client, fake_embeddings()).search("delivery fee")
+    finally:
+        client.close()
 
     assert result["found"] is False
     assert result["results"] == []
     assert isinstance(result["error"], str) and result["error"]
 
 
-def test_K8_search_on_missing_collection_returns_error_not_crash():
-    """K8: searching a collection that was never built reports an error and does not crash."""
-    client = memory_qdrant()
+def test_K8_search_on_unbuilt_namespace_returns_error_not_crash():
+    """K8: searching a namespace that was never built reports an error and does not crash."""
+    client = memory_pinecone()
     try:
         result = HelpSearch(client, fake_embeddings(), collection="missing_help").search(
             "delivery fee"
@@ -212,8 +258,9 @@ def test_K5_cli_rebuild_index_prints_pages_and_chunks(monkeypatch, capsys):
     from copilot import cli
 
     monkeypatch.setattr(config, "get_embeddings", fake_embeddings)
-    monkeypatch.setattr(config, "get_vector_client", memory_qdrant)
-    monkeypatch.delenv("QDRANT_COLLECTION", raising=False)
+    client = memory_pinecone()
+    monkeypatch.setattr(config, "get_vector_client", lambda: client)
+    monkeypatch.setenv("PINECONE_NAMESPACE", "cli_help")
     expected_chunks = len(split_pages(load_help_pages()))
 
     code = cli.main(["rebuild-index"])
@@ -222,6 +269,7 @@ def test_K5_cli_rebuild_index_prints_pages_and_chunks(monkeypatch, capsys):
     assert code == 0
     assert "20 pages" in output
     assert f"{expected_chunks} chunks" in output
+    assert set(client.records) == {"cli_help"}
     assert "Traceback" not in output
 
 

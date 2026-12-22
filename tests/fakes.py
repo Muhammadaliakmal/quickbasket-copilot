@@ -6,15 +6,19 @@ call — records every list of messages it receives, accepts `bind_tools` so it
 works inside LangChain's `create_agent`, and can hand out scripted objects for
 structured output (used by the ticket triage bonus). It never uses the network.
 """
+import json
+from math import hypot
 from typing import Any
 from uuid import uuid4
 
+import httpx
 from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
-from qdrant_client import QdrantClient
+
+from copilot.pinecone_store import PineconeClient
 
 
 def fake_embeddings() -> DeterministicFakeEmbedding:
@@ -26,9 +30,93 @@ def fake_embeddings() -> DeterministicFakeEmbedding:
     return DeterministicFakeEmbedding(size=64)
 
 
-def memory_qdrant() -> QdrantClient:
-    """Return an in-memory Qdrant client; tests never touch disk or cloud (P4, K4)."""
-    return QdrantClient(":memory:")
+class MemoryPinecone(PineconeClient):
+    """Run the real Pinecone REST client against an in-memory test index."""
+
+    def __init__(self, dimension: int) -> None:
+        """Prepare an isolated index with HTTP request capture."""
+        self.records: dict[str, dict[str, dict[str, Any]]] = {}
+        self.requests: list[httpx.Request] = []
+        self.dimension = dimension
+        self._failed_path: str | None = None
+        self._lsn: dict[str, int] = {}
+        super().__init__(
+            "quickbasket-help", "test-pinecone-key", transport=httpx.MockTransport(self._respond)
+        )
+
+    def fail_next(self, path: str) -> None:
+        """Return a 503 for the next request to the given path."""
+        self._failed_path = path
+
+    def _respond(self, request: httpx.Request) -> httpx.Response:
+        """Check the REST contract and emulate the Pinecone responses used by help search."""
+        self.requests.append(request)
+        path = request.url.path
+        assert request.headers["api-key"] == "test-pinecone-key"
+        assert request.headers["x-pinecone-api-version"]
+        if self._failed_path == path:
+            self._failed_path = None
+            return httpx.Response(503, json={"message": "test provider unavailable"})
+
+        if request.url.host == "api.pinecone.io":
+            assert (request.method, path) == ("GET", f"/indexes/{self.index_name}")
+            return httpx.Response(200, json={
+                "host": "test.svc.pinecone.io",
+                "dimension": self.dimension,
+                "metric": "cosine",
+                "status": {"ready": True},
+                "spec": {"serverless": {}},
+            })
+
+        assert request.url.host == "test.svc.pinecone.io"
+        if (request.method, path) == ("GET", "/vectors/fetch"):
+            params = request.url.params
+            records = self.records.get(params["namespace"], {})
+            return httpx.Response(200, json={
+                "vectors": {
+                    record_id: records[record_id]
+                    for record_id in params.get_list("ids") if record_id in records
+                }
+            })
+
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        namespace = payload["namespace"]
+        if path == "/vectors/upsert":
+            records = payload["vectors"]
+            assert all(len(record["values"]) == self.dimension for record in records)
+            self.records.setdefault(namespace, {}).update(
+                (record["id"], record) for record in records
+            )
+            lsn = self._lsn.get(namespace, 0) + 1
+            self._lsn[namespace] = lsn
+            return httpx.Response(
+                200, json={"upsertedCount": len(records)},
+                headers={"x-pinecone-request-lsn": str(lsn)},
+            )
+
+        assert path == "/query"
+        assert payload["includeMetadata"] is True
+        vector = payload["vector"]
+        assert len(vector) == self.dimension
+        revision = payload["filter"]["help_revision"]["$eq"]
+        matches = []
+        for record in self.records.get(namespace, {}).values():
+            if record["metadata"].get("help_revision") == revision:
+                values = record["values"]
+                score = sum(left * right for left, right in zip(vector, values, strict=True))
+                score /= hypot(*vector) * hypot(*values)
+                matches.append({"id": record["id"], "metadata": record["metadata"], "score": score})
+        matches.sort(key=lambda match: match["score"], reverse=True)
+        return httpx.Response(
+            200, json={"matches": matches[:payload["topK"]]},
+            headers={"x-pinecone-max-indexed-lsn": str(self._lsn.get(namespace, 0))},
+        )
+
+
+def memory_pinecone(dimension: int = 64) -> MemoryPinecone:
+    """Return a new Pinecone test client that uses no disk or network."""
+    return MemoryPinecone(dimension)
 
 
 def text(content: str) -> AIMessage:

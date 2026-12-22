@@ -204,7 +204,7 @@ class TicketDesk:
         the same reason when there is no order) gets a note and returns the
         existing number with `existing: True` (T7).
         """
-        with self._lock:
+        with self._lock, self._db:
             customer = str(customer_id or "").strip()
             if not customer:
                 return {"ok": False, "error": "customer id is required"}
@@ -246,15 +246,44 @@ class TicketDesk:
                     return {"ok": False, "error": "refund amount must be a number"}
                 refund_reason = str(refund.get("refund_reason", "")).strip() or None
 
+            # T7: the lookup and write must share a transaction across desk instances.
+            self._db.execute("BEGIN IMMEDIATE")
             existing = self._find_existing(customer, reason, clean_order)
             if existing is not None:
-                note = f"Customer contacted again: {_clean_text(clean_summary)}"
-                self.add_note(existing["ticket_id"], note)
-                refreshed = self.get(existing["ticket_id"]) or existing
+                note = f"Customer contacted again ({reason}): {_clean_text(clean_summary)}"
+                new_priority = max(
+                    existing["priority"], chosen_priority, key=_PRIORITY_RANK.__getitem__
+                )
+                if reason == "refund_review" and refund_sku and refund_amount is not None:
+                    details = f"Refund review for {refund_sku}, Rs {refund_amount}, {refund_reason}."
+                    note += f" {_clean_text(details)}"
+                    # T8: attach the first refund to the existing order ticket for staff approval.
+                    # Keep later requests as notes so they cannot replace the item being reviewed.
+                    if existing["sku"] is None or existing["amount"] is None:
+                        self._db.execute(
+                            "UPDATE tickets SET reason = ?, sku = ?, amount = ?, refund_reason = ? "
+                            "WHERE ticket_id = ?",
+                            (
+                                reason, refund_sku, refund_amount, refund_reason,
+                                existing["ticket_id"],
+                            ),
+                        )
+                        note += f" Previous ticket reason: {existing['reason']}."
+                previous_note = existing["internal_note"]
+                self._db.execute(
+                    "UPDATE tickets SET internal_note = ?, priority = ?, updated_at = ? "
+                    "WHERE ticket_id = ?",
+                    (
+                        f"{previous_note}\n{note}" if previous_note else note,
+                        new_priority,
+                        _now(),
+                        existing["ticket_id"],
+                    ),
+                )
                 return {
                     "ok": True,
-                    "ticket_id": refreshed["ticket_id"],
-                    "status": refreshed["status"],
+                    "ticket_id": existing["ticket_id"],
+                    "status": existing["status"],
                     "existing": True,
                 }
 
@@ -287,7 +316,6 @@ class TicketDesk:
                     refund_reason,
                 ),
             )
-            self._db.commit()
             return {
                 "ok": True,
                 "ticket_id": ticket_id,

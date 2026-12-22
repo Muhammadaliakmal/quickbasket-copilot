@@ -1,7 +1,7 @@
 """Project settings (TECH-REQUIREMENTS S4-S5, Phase 2 P3).
 
 Everything comes from the environment (.env). This module is the ONLY place
-allowed to create a chat model, an embedding model or a Qdrant client; every
+allowed to create a chat model, an embedding model or a Pinecone client; every
 other module receives them from outside, so tests can pass fakes
 (R29, G18, contract section 4).
 """
@@ -14,7 +14,8 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.messages import HumanMessage
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from qdrant_client import QdrantClient
+
+from copilot.pinecone_store import PineconeClient
 
 # Read .env into the environment once, at import.
 # load_dotenv never overwrites variables already set, so tests can monkeypatch.
@@ -110,7 +111,7 @@ def _embedding_dim() -> int:
     """Read EMBEDDING_DIM as a positive whole number (P3, K3).
 
     Missing or invalid values stop with a clear error naming the setting, so
-    a typo never creates a collection with the wrong vector size.
+    a typo never creates an index with the wrong vector size.
     """
     raw = os.getenv("EMBEDDING_DIM", "").strip()
     try:
@@ -190,18 +191,20 @@ def get_embeddings() -> Embeddings:
     )
 
 
-def get_vector_client() -> QdrantClient:
-    """Create the Qdrant client from the settings (P3, K4, G18).
+def get_vector_client() -> PineconeClient:
+    """Configure the backend Pinecone client from its index name and secret key."""
+    api_key = os.getenv("PINECONE_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("PINECONE_API_KEY is missing. Set it in the backend environment.")
+    index_name = os.getenv("PINECONE_INDEX", "").strip() or "quickbasket-help"
+    return PineconeClient(index_name=index_name, api_key=api_key)
 
-    A non-empty QDRANT_URL selects Qdrant Cloud (with QDRANT_API_KEY). An empty
-    QDRANT_URL selects the local disk folder in QDRANT_PATH, used offline.
-    """
-    url = os.getenv("QDRANT_URL", "").strip()
-    if url:
-        api_key = os.getenv("QDRANT_API_KEY", "").strip() or None
-        return QdrantClient(url=url, api_key=api_key)
-    path = os.getenv("QDRANT_PATH", "").strip() or "qdrant_data"
-    return QdrantClient(path=path)
+
+def get_help_namespace() -> str:
+    """Return the Pinecone namespace shared by indexing and help search."""
+    from copilot.knowledge import DEFAULT_HELP_NAMESPACE
+
+    return os.getenv("PINECONE_NAMESPACE", "").strip() or DEFAULT_HELP_NAMESPACE
 
 
 def _reply_text(content: object) -> str:
@@ -228,15 +231,15 @@ def _check_model() -> None:
 
 
 def _check_rag() -> None:
-    """P3: embed one short text and ping Qdrant, printing both checks."""
+    """P3: embed one short text and ping Pinecone, printing both checks."""
     vector = get_embeddings().embed_query("QuickBasket help center check")
     print(f"Embedding length: {len(vector)}")
     client = get_vector_client()
     try:
-        client.get_collections()
+        client.check_dimension(len(vector))
     finally:
         client.close()
-    print("Qdrant OK")
+    print("Pinecone OK")
 
 
 if __name__ == "__main__":

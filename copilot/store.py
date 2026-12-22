@@ -7,6 +7,7 @@ Each store instance keeps its own tickets and refunds — no globals (R18).
 import json
 import re
 import sqlite3
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -107,9 +108,9 @@ def _mask_phone(phone: str) -> str:
 class Store:
     """Order, product, refund and ticket tools for one store (R1-R18).
 
-    Plain Python, no AI. Each instance loads the data once and keeps its own
-    tickets and refunds starting empty (R18) — nothing is shared globally, so
-    two stores (or two tests) can never see each other's state.
+    Each instance loads the order and product data once. Memory-only stores
+    start with empty tickets and refunds (R18). Stores opened on the same
+    SQLite file share the refund ledger (X3).
     """
 
     def __init__(self, data_dir: str = "data", today: str | None = None,
@@ -140,6 +141,7 @@ class Store:
         self._refunds: list[dict] = []
         self._next_ticket = 1
         self._next_refund = 1
+        self._write_lock = threading.RLock()
         self._db: sqlite3.Connection | None = None
         self._db_path = str(db_path) if db_path is not None else None
         if self._db_path is not None:
@@ -172,20 +174,6 @@ class Store:
             """
         )
         self._db.commit()
-        refund_rows = self._db.execute(
-            "SELECT refund_id, order_id, sku, reason, amount "
-            "FROM store_refunds ORDER BY seq"
-        ).fetchall()
-        self._refunds = [
-            {
-                "refund_id": row["refund_id"],
-                "order_id": row["order_id"],
-                "sku": row["sku"],
-                "reason": row["reason"],
-                "amount": row["amount"],
-            }
-            for row in refund_rows
-        ]
         ticket_rows = self._db.execute(
             "SELECT ticket_id, summary, category, priority, order_id "
             "FROM store_tickets ORDER BY seq"
@@ -201,7 +189,6 @@ class Store:
             for row in ticket_rows
         ]
         # X3/R13: continue the counters after the saved numbers, never reuse one.
-        self._next_refund = self._next_number([r["refund_id"] for r in self._refunds], "RF-")
         self._next_ticket = self._next_number([t["ticket_id"] for t in self._tickets], "T-")
 
     @staticmethod
@@ -231,7 +218,6 @@ class Store:
                 refund["amount"],
             ),
         )
-        self._db.commit()
 
     def _save_ticket(self, ticket: dict) -> None:
         """Persist one Phase 1 ticket row when a database was configured (X3)."""
@@ -253,9 +239,10 @@ class Store:
 
     def close(self) -> None:
         """Close the SQLite connection if one is open."""
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        with self._write_lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     def get_order(self, order_id: str) -> dict | None:
         """Look up an order given in any form (`qb1001`, `QB 1001`, ...) (R1-R4).
@@ -401,11 +388,9 @@ class Store:
 
         # --- R13: each item line only once (tracked per order+sku, since a
         # refund record stores the SKU, see contract list_refunds) ---
-        for refund in self._refunds:
-            if (refund["order_id"] == raw["order_id"]
-                    and refund["sku"].lower() == line["sku"].lower()):
-                return {"eligible": False, "amount": 0,
-                        "message": "this item was already refunded"}
+        if self._already_refunded(raw["order_id"], line["sku"]):
+            return {"eligible": False, "amount": 0,
+                    "message": "this item was already refunded"}
 
         # --- R12: qty x price of the line; the delivery fee is never included ---
         amount = line["qty"] * line["price"]
@@ -427,7 +412,32 @@ class Store:
             `{"ok": True, "refund_id": "RF-0001", "amount": int}` or
             `{"ok": False, "error": str}` — never raises (R28).
         """
-        # R14: re-run every refund rule before any money moves.
+        with self._write_lock:
+            if self._db is None:
+                return self._issue_refund(order_id, sku, reason)
+            try:
+                with self._db:
+                    # R13/R14: serialize the eligibility check and write across the API and CLI.
+                    self._db.execute("BEGIN IMMEDIATE")
+                    return self._issue_refund(order_id, sku, reason)
+            except sqlite3.Error:
+                return {"ok": False, "error": "Could not save the refund. Please try again."}
+
+    def _already_refunded(self, order_id: str, sku: str) -> bool:
+        """Read the current refund ledger, including writes from the staff CLI."""
+        with self._write_lock:
+            if self._db is not None:
+                return self._db.execute(
+                    "SELECT 1 FROM store_refunds WHERE order_id = ? AND sku = ? COLLATE NOCASE",
+                    (order_id, sku),
+                ).fetchone() is not None
+            return any(
+                refund["order_id"] == order_id and refund["sku"].lower() == sku.lower()
+                for refund in self._refunds
+            )
+
+    def _issue_refund(self, order_id: str, sku: str, reason: str) -> dict:
+        """Recheck eligibility and record the refund under the caller's write lock."""
         verdict = self.check_refund(order_id, sku, reason)
         if not verdict["eligible"]:
             return {"ok": False, "error": verdict["message"]}
@@ -443,16 +453,22 @@ class Store:
 
         # R14/R17-style numbering: RF-0001, RF-0002, ... Only a successful
         # refund advances the counter, so refused attempts consume no number.
+        next_number = self._next_refund
+        if self._db is not None:
+            ids = self._db.execute("SELECT refund_id FROM store_refunds")
+            next_number = self._next_number([row["refund_id"] for row in ids], "RF-")
         refund = {
-            "refund_id": f"RF-{self._next_refund:04d}",
+            "refund_id": f"RF-{next_number:04d}",
             "order_id": raw["order_id"],
             "sku": line["sku"],
             "reason": _normalize_reason(reason),
             "amount": verdict["amount"],  # R12: qty x price, no delivery fee
         }
-        self._refunds.append(refund)
-        self._save_refund(refund)  # X3: survives a restart and keeps R13 working
-        self._next_refund += 1
+        if self._db is None:
+            self._refunds.append(refund)
+            self._next_refund += 1
+        else:
+            self._save_refund(refund)
 
         return {"ok": True, "refund_id": refund["refund_id"],
                 "amount": refund["amount"]}
@@ -501,17 +517,17 @@ class Store:
             if canonical is None or canonical not in self._orders:
                 return {"ok": False, "error": "order not found"}
 
-        ticket = {
-            "ticket_id": f"T-{self._next_ticket:04d}",
-            "summary": clean_summary,
-            "category": category,
-            "priority": priority,
-            "order_id": canonical,
-        }
-        # Only a successful ticket advances the counter (refused = no number).
-        self._tickets.append(ticket)
-        self._save_ticket(ticket)  # X3: Phase 1 tickets survive a restart too
-        self._next_ticket += 1
+        with self._write_lock:
+            ticket = {
+                "ticket_id": f"T-{self._next_ticket:04d}",
+                "summary": clean_summary,
+                "category": category,
+                "priority": priority,
+                "order_id": canonical,
+            }
+            self._save_ticket(ticket)  # X3: Phase 1 tickets survive a restart too
+            self._tickets.append(ticket)
+            self._next_ticket += 1
         return {"ok": True, "ticket_id": ticket["ticket_id"]}
 
     def list_tickets(self) -> list[dict]:
@@ -529,4 +545,10 @@ class Store:
         Returns fresh dicts each call (TECH-REQUIREMENTS section 4):
         `refund_id`, `order_id`, `sku`, `reason`, `amount`.
         """
-        return [dict(refund) for refund in self._refunds]
+        with self._write_lock:
+            if self._db is None:
+                return [dict(refund) for refund in self._refunds]
+            rows = self._db.execute(
+                "SELECT refund_id, order_id, sku, reason, amount FROM store_refunds ORDER BY seq"
+            )
+            return [dict(row) for row in rows]

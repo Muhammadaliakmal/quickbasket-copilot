@@ -73,6 +73,7 @@ export default function CustomerChatPage() {
   const [ticketsError, setTicketsError] = useState("");
   const endRef = useRef(null);
   const inputRef = useRef(null);
+  const activeSession = useRef(null);
 
   // Restore a session for this browser tab after a reload (W7).
   useEffect(() => {
@@ -86,6 +87,7 @@ export default function CustomerChatPage() {
         customerId: data.customerId,
         name: data.name || data.customerId,
       };
+      activeSession.current = restored;
       setSession(restored);
       setMessages([
         {
@@ -112,6 +114,7 @@ export default function CustomerChatPage() {
    * @param {string} message Optional login error to display.
    */
   function goToLogin(message) {
+    activeSession.current = null;
     try {
       window.sessionStorage.removeItem(SESSION_KEY);
     } catch {
@@ -170,6 +173,7 @@ export default function CustomerChatPage() {
       } catch {
         /* the in-memory session still works */
       }
+      activeSession.current = nextSession;
       setSession(nextSession);
       setChatId(newChatId());
       setMessages([
@@ -222,6 +226,7 @@ export default function CustomerChatPage() {
         body: JSON.stringify({ chat_id: chatId, message }),
       });
       const data = await readJson(response);
+      if (activeSession.current !== session) return;
       if (response.status === 401) {
         goToLogin("Your session has ended. Please log in again.");
         return;
@@ -244,14 +249,17 @@ export default function CustomerChatPage() {
         },
       ]);
     } catch {
+      if (activeSession.current !== session) return;
       setChatError(
         "Could not reach QuickBasket. Check your connection and try again."
       );
     } finally {
-      setBusy(false);
-      setTimeout(() => {
-        if (inputRef.current) inputRef.current.focus();
-      }, 0);
+      if (activeSession.current === session) {
+        setBusy(false);
+        setTimeout(() => {
+          if (inputRef.current) inputRef.current.focus();
+        }, 0);
+      }
     }
   }
 
@@ -286,6 +294,7 @@ export default function CustomerChatPage() {
   function handleNewChat() {
     if (busy) return;
     setChatId(newChatId());
+    setInput("");
     setChatError("");
     setMessages([
       { id: nextMessageId(), role: "system", text: "New chat started." },
@@ -312,7 +321,7 @@ export default function CustomerChatPage() {
 
   /** W5/T10: load and show only this customer's tickets. */
   async function handleMyTickets() {
-    if (!session) return;
+    if (!session || ticketsLoading) return;
     setTicketsOpen(true);
     setTicketsLoading(true);
     setTicketsError("");
@@ -322,6 +331,7 @@ export default function CustomerChatPage() {
         headers: { Authorization: "Bearer " + session.token },
       });
       const data = await readJson(response);
+      if (activeSession.current !== session) return;
       if (response.status === 401) {
         goToLogin("Your session has ended. Please log in again.");
         return;
@@ -333,9 +343,10 @@ export default function CustomerChatPage() {
       setTickets(Array.isArray(data.tickets) ? data.tickets : []);
       setTicketsLoaded(true);
     } catch {
+      if (activeSession.current !== session) return;
       setTicketsError("Could not reach QuickBasket to load your tickets.");
     } finally {
-      setTicketsLoading(false);
+      if (activeSession.current === session) setTicketsLoading(false);
     }
   }
 
@@ -361,6 +372,7 @@ export default function CustomerChatPage() {
               id="my-tickets-btn"
               className="btn ghost"
               onClick={handleMyTickets}
+              disabled={ticketsLoading}
             >
               My tickets
             </button>

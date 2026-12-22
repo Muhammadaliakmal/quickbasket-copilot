@@ -2,11 +2,11 @@
 
 Every test writes temporary JSONL cases and reports under `tmp_path` and
 injects a fake search, `FakeChatModel` or both, so pytest never calls Gemini,
-Qdrant or the network and never reads `.env` (AGENTS.md section 9).
+Pinecone or the network and never reads `.env` (AGENTS.md section 9).
 """
 import json
 
-from tests.fakes import FakeChatModel, text, tool_call
+from tests.fakes import FakeChatModel, fake_embeddings, memory_pinecone, text, tool_call
 
 
 def _write_jsonl(path, rows):
@@ -50,6 +50,41 @@ class _NoSearch:
 
 class TestE1HelpSearch:
     """E1: help search scores whether the expected file is in the results."""
+
+    def test_E1_reads_help_from_the_configured_pinecone_namespace(self, tmp_path, monkeypatch):
+        """The real help search runs through the eval runner with the configured namespace."""
+        from copilot.knowledge import build_index
+        from evals.run_phase2 import run_phase2
+
+        namespace = "eval-test-help"
+        monkeypatch.setenv("PINECONE_NAMESPACE", namespace)
+        monkeypatch.setenv("MIN_SCORE", "0.6")
+        help_dir = tmp_path / "help"
+        help_dir.mkdir()
+        passage = "We replace leaking milk cartons on the delivery day."
+        (help_dir / "milk.md").write_text(f"# Milk\n\n{passage}", encoding="utf-8")
+        help_cases = _write_jsonl(tmp_path / "help.jsonl", [
+            {"id": "H1", "question": passage, "expected_file": "milk.md"},
+        ])
+        empty_cases = _write_jsonl(tmp_path / "empty.jsonl", [])
+        client = memory_pinecone()
+        embeddings = fake_embeddings()
+        try:
+            build_index(client, embeddings, collection=namespace, folder=help_dir)
+            report = run_phase2(
+                embeddings=embeddings,
+                vector_client=client,
+                help_cases_path=help_cases,
+                handover_cases_path=empty_cases,
+                attacks_path=empty_cases,
+                log_path=tmp_path / "evals.jsonl",
+                results_path=tmp_path / "results.md",
+            )
+        finally:
+            client.close()
+
+        assert report["help_score"] == report["help_total"] == 1
+        assert report["help_cases"][0]["files"] == ["milk.md"]
 
     def test_E1_help_search_scores_hits_and_misses_and_writes_report(self, tmp_path):
         """E1: expected file in top results is a hit; a wrong file is a miss."""

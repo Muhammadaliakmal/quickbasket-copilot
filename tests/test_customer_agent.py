@@ -1,7 +1,7 @@
 """Tests for Feature 5: customer agent and backend (A1-A12, T8, T9).
 
 All tests run offline with `FakeChatModel`, `fake_embeddings()`,
-`memory_qdrant()`, `TicketDesk(":memory:")` and FastAPI's `TestClient`;
+`memory_pinecone()`, `TicketDesk(":memory:")` and FastAPI's `TestClient`;
 no model key or network is needed.
 """
 import json
@@ -24,7 +24,7 @@ from copilot.tickets import TicketDesk
 from tests.fakes import (
     FakeChatModel,
     fake_embeddings,
-    memory_qdrant,
+    memory_pinecone,
     text,
     tool_call,
 )
@@ -35,7 +35,7 @@ class BrokenSearch:
 
     def search(self, query):
         """Raise a clear internal error instead of returning results."""
-        raise RuntimeError("Qdrant unavailable")
+        raise RuntimeError("Pinecone unavailable")
 
 
 def _message_text(message):
@@ -90,7 +90,7 @@ def _log_lines(path):
 @pytest.fixture
 def search():
     """Indexed help search with fake embeddings in memory."""
-    client = memory_qdrant()
+    client = memory_pinecone()
     embeddings = fake_embeddings()
     build_index(client, embeddings)
     try:

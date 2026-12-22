@@ -365,13 +365,13 @@ def _run_triage_command(message: str) -> int:
 
 
 def _run_rebuild_index_command() -> int:
-    """K5: rebuild the Qdrant help index from the settings and print the counts.
+    """K5: rebuild the Pinecone help index from the settings and print the counts.
 
-    Embeddings and the Qdrant client come from `copilot.config` (G18). A
-    missing setting or unreachable Qdrant prints a clear message and returns
+    Embeddings and the Pinecone client come from `copilot.config` (G18). A
+    missing setting or unreachable Pinecone prints a clear message and returns
     1 instead of a traceback.
     """
-    from copilot.config import get_embeddings, get_vector_client
+    from copilot.config import get_embeddings, get_help_namespace, get_vector_client
     from copilot.knowledge import build_index
 
     try:
@@ -381,7 +381,7 @@ def _run_rebuild_index_command() -> int:
         print(f"Configuration error: {exc}")
         return 1
 
-    collection = os.getenv("QDRANT_COLLECTION", "").strip() or "quickbasket_help"
+    collection = get_help_namespace()
     try:
         result = build_index(client, embeddings, collection=collection)
     except Exception as exc:

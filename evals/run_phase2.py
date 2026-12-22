@@ -1,6 +1,6 @@
 """Real-service evaluations for the QuickBasket Phase 2 customer assistant (E1-E3).
 
-Runs the three Phase 2 eval sets against the real embeddings, Qdrant help
+Runs the three Phase 2 eval sets against the real embeddings, Pinecone help
 index, chat model and FastAPI backend:
 
 - E1: `evals/help_cases.jsonl` through `HelpSearch` (no chat model).
@@ -90,7 +90,9 @@ def _configured_search(search: Any, embeddings: Any, vector_client: Any) -> Any:
             vector_client = get_vector_client()
     from copilot.knowledge import HelpSearch
 
-    collection = os.getenv("QDRANT_COLLECTION", "").strip() or "quickbasket_help"
+    from copilot.config import get_help_namespace
+
+    collection = get_help_namespace()
     raw_min = os.getenv("MIN_SCORE", "").strip()
     try:
         min_score = float(raw_min) if raw_min else 0.6
@@ -369,9 +371,9 @@ def run_phase2(
     Args:
         model: chat model; `None` builds the real one from the settings.
         search: `HelpSearch` (or compatible fake); `None` builds it from the
-            embeddings and Qdrant settings.
+            embeddings and Pinecone settings.
         embeddings: embedding model used to build `search` when it is omitted.
-        vector_client: Qdrant client used to build `search` when it is omitted.
+        vector_client: Pinecone client used to build `search` when it is omitted.
         customers: customer dict; `None` loads `data/customers.json`.
         app_factory: optional callable building one fresh FastAPI app and store
             for an E3 attack; `None` uses the real `create_app` and memory store.
@@ -435,7 +437,7 @@ def run_phase2(
 def main() -> int:
     """Run the real Phase 2 evals and print the E1-E3 scores.
 
-    Creates the real embedding model, Qdrant client and chat model through
+    Creates the real embedding model, Pinecone client and chat model through
     `copilot.config`; missing settings print the clear configuration message
     and return 1 without using quota.
     """

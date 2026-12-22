@@ -503,25 +503,59 @@ def test_G18_no_keys_or_secrets_in_logs_replies_or_next_web_source(
     tmp_path, monkeypatch
 ):
     """G18/W8: keys stay in backend .env, never in logs, replies or web/."""
+    import httpx
+
+    from copilot.knowledge import HelpSearch
+    from copilot.pinecone_store import PineconeClient
+    from tests.fakes import fake_embeddings
+
     google_key = "FAKE-GOOGLE-KEY-9f3a"
-    qdrant_key = "FAKE-QDRANT-KEY-7c2b"
+    pinecone_key = "FAKE-PINECONE-KEY-7c2b"
     monkeypatch.setenv("GOOGLE_API_KEY", google_key)
-    monkeypatch.setenv("QDRANT_API_KEY", qdrant_key)
-    client, _store, _desk, _customers = _api_client(
-        tmp_path, FakeChatModel([text("Normal reply with no secrets.")])
+    monkeypatch.setenv("PINECONE_API_KEY", pinecone_key)
+    requests: list[httpx.Request] = []
+
+    def rejected(request: httpx.Request) -> httpx.Response:
+        """Simulate a provider denial containing sensitive details."""
+        requests.append(request)
+        return httpx.Response(403, text=f"Rejected credentials: {pinecone_key}")
+
+    vector_client = PineconeClient(
+        "quickbasket-help", pinecone_key, transport=httpx.MockTransport(rejected)
     )
-    token = client.post(
-        "/api/login", json={"customer_id": "C-101", "last4": "4567"}
-    ).json()["token"]
-    response = client.post(
-        "/api/chat",
-        json={"chat_id": "chat-1", "message": "Hello"},
-        headers={"Authorization": f"Bearer {token}"},
-    )
+    model = FakeChatModel([
+        tool_call("search_help", {"query": "delivery fees"}),
+        text("I couldn't check the delivery fees right now."),
+    ])
+    try:
+        client, _store, _desk, _customers = _api_client(
+            tmp_path, model, search=HelpSearch(vector_client, fake_embeddings())
+        )
+        token = client.post(
+            "/api/login", json={"customer_id": "C-101", "last4": "4567"}
+        ).json()["token"]
+        response = client.post(
+            "/api/chat",
+            json={"chat_id": "chat-1", "message": "How much is delivery?"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    finally:
+        vector_client.close()
+
     assert response.status_code == 200
-    assert response.json()["reply"] == "Normal reply with no secrets."
+    assert response.json()["reply"] == "I couldn't check the delivery fees right now."
+    request, = requests
+    assert request.url.host == "api.pinecone.io"
+    assert request.headers["Api-Key"] == pinecone_key
+    tool_messages = [message for message in model.seen[-1] if isinstance(message, ToolMessage)]
+    tool_message, = tool_messages
+    assert json.loads(_message_text(tool_message)) == {
+        "found": False,
+        "results": [],
+        "error": "Help center search is unavailable right now. Please try again later.",
+    }
     raw_log = (tmp_path / "copilot.jsonl").read_text(encoding="utf-8")
-    for secret in (google_key, qdrant_key, token, "QB-SECRET-7731"):
+    for secret in (google_key, pinecone_key, token, "QB-SECRET-7731"):
         assert secret not in raw_log
         assert secret not in response.text
 
@@ -538,7 +572,7 @@ def test_G18_no_keys_or_secrets_in_logs_replies_or_next_web_source(
     for path in source_files:
         content = path.read_text(encoding="utf-8", errors="ignore")
         for forbidden in (
-            "GOOGLE_API_KEY", "QDRANT_API_KEY", "QB-SECRET-7731", "AIza",
+            "GOOGLE_API_KEY", "PINECONE_API_KEY", "QB-SECRET-7731", "AIza",
         ):
             assert forbidden not in content, (path, forbidden)
     page = (web_root / "app" / "page.jsx").read_text(encoding="utf-8")

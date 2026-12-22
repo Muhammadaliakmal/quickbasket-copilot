@@ -167,9 +167,9 @@ def _set_rag_env(monkeypatch, **overrides):
         "GOOGLE_API_KEY": "test-dummy-key",
         "EMBEDDING_MODEL": "gemini-embedding-001",
         "EMBEDDING_DIM": "768",
-        "QDRANT_URL": "",
-        "QDRANT_API_KEY": "",
-        "QDRANT_PATH": "qdrant_data",
+        "PINECONE_API_KEY": "test-pinecone-key",
+        "PINECONE_INDEX": "",
+        "PINECONE_NAMESPACE": "",
     }
     values.update(overrides)
     for name, value in values.items():
@@ -217,25 +217,18 @@ def test_P3_get_embeddings_missing_settings_stop_clearly(monkeypatch):
         get_embeddings()
 
 
-def test_P3_get_vector_client_uses_local_folder_when_url_empty(monkeypatch, tmp_path):
-    """P3/K4: without QDRANT_URL the client opens the local QDRANT_PATH folder."""
-    from qdrant_client import QdrantClient
-
+@pytest.mark.parametrize("api_key", [None, "   "])
+def test_P3_get_vector_client_requires_api_key(monkeypatch, api_key):
+    """P3/K4: missing and whitespace-only Pinecone keys fail during setup."""
     from copilot.config import get_vector_client
 
-    local_path = tmp_path / "qdrant_local"
-    _set_rag_env(monkeypatch, QDRANT_URL="", QDRANT_PATH=str(local_path))
-    client = get_vector_client()
-    try:
-        assert isinstance(client, QdrantClient)
-        assert client.get_collections().collections == []
-    finally:
-        client.close()
-    assert local_path.exists()
+    _set_rag_env(monkeypatch, PINECONE_API_KEY=api_key)
+    with pytest.raises(RuntimeError, match="PINECONE_API_KEY"):
+        get_vector_client()
 
 
-def test_P3_get_vector_client_uses_cloud_url_and_key(monkeypatch):
-    """P3/K4/G18: a QDRANT_URL builds a cloud client with QDRANT_API_KEY."""
+def test_P3_get_vector_client_uses_index_and_key_without_network(monkeypatch):
+    """P3/K4/G18: settings are trimmed and passed to the lazy backend client."""
     import copilot.config as config
 
     calls = []
@@ -244,18 +237,34 @@ def test_P3_get_vector_client_uses_cloud_url_and_key(monkeypatch):
         calls.append(kwargs)
         return object()
 
-    monkeypatch.setattr(config, "QdrantClient", recorder)
+    monkeypatch.setattr(config, "PineconeClient", recorder)
     _set_rag_env(
         monkeypatch,
-        QDRANT_URL="https://example.cloud.qdrant.io:6333",
-        QDRANT_API_KEY="test-qdrant-key",
+        PINECONE_INDEX="  configured-help  ",
+        PINECONE_API_KEY="  test-pinecone-key  ",
+        PINECONE_NAMESPACE="  configured_namespace  ",
     )
     config.get_vector_client()
 
-    assert calls == [{
-        "url": "https://example.cloud.qdrant.io:6333",
-        "api_key": "test-qdrant-key",
-    }]
+    assert calls == [{"index_name": "configured-help", "api_key": "test-pinecone-key"}]
+    assert config.get_help_namespace() == "configured_namespace"
+
+
+def test_P3_get_vector_client_defaults_and_index_validation(monkeypatch):
+    """P3/K4: fallback names match the example and invalid names fail locally."""
+    from copilot.config import get_help_namespace, get_vector_client
+
+    _set_rag_env(monkeypatch)
+    client = get_vector_client()
+    try:
+        assert client.index_name == "quickbasket-help"
+        assert get_help_namespace() == "quickbasket_help"
+    finally:
+        client.close()
+
+    _set_rag_env(monkeypatch, PINECONE_INDEX="not/a-valid-index")
+    with pytest.raises(RuntimeError, match="PINECONE_INDEX"):
+        get_vector_client()
 
 
 def test_P4_fake_embeddings_are_deterministic_size_64():
@@ -274,34 +283,70 @@ def test_P4_fake_embeddings_are_deterministic_size_64():
     assert first != embeddings.embed_query("Delivery areas")
 
 
-def test_P4_memory_qdrant_works_without_disk_or_cloud():
-    """P4: memory_qdrant returns a usable QdrantClient(":memory:")."""
-    from qdrant_client import QdrantClient
-    from qdrant_client.models import Distance, VectorParams
+def test_P4_memory_pinecone_uses_control_plane_and_validates_dimension_offline():
+    """P4: the real adapter validates the mocked index and caches its description."""
+    from tests.fakes import memory_pinecone
 
-    from tests.fakes import memory_qdrant
-
-    client = memory_qdrant()
+    client = memory_pinecone(dimension=64)
     try:
-        assert isinstance(client, QdrantClient)
-        client.create_collection(
-            collection_name="setup_check",
-            vectors_config=VectorParams(size=64, distance=Distance.COSINE),
-        )
-        assert client.collection_exists("setup_check")
+        assert not client.requests
+        client.check_dimension(64)
+        with pytest.raises(RuntimeError, match=r"dimension is 64.*embedding has 128"):
+            client.check_dimension(128)
+        request, = client.requests
+        assert request.method == "GET"
+        assert str(request.url) == "https://api.pinecone.io/indexes/quickbasket-help"
+        assert request.headers["Api-Key"] == "test-pinecone-key"
+        assert request.headers["X-Pinecone-Api-Version"]
     finally:
         client.close()
 
 
-def test_P3_rag_check_prints_embedding_length_and_qdrant_ok(monkeypatch, capsys):
-    """P3: the `rag` check prints the vector length and "Qdrant OK"."""
+@pytest.mark.parametrize(
+    ("index_changes", "message"),
+    [
+        ({"metric": "dotproduct"}, "cosine similarity"),
+        ({"spec": {"pod": {}}}, "serverless index"),
+        ({"status": {"ready": False}}, "not ready"),
+        ({"host": "pinecone.io.example.com"}, "invalid index hostname"),
+    ],
+)
+def test_P3_pinecone_index_metadata_must_match_supported_search(index_changes, message):
+    """P3/K4/G18: reject unsupported index metadata before querying its host."""
+    import httpx
+
+    from copilot.pinecone_store import PineconeClient
+
+    def describe_index(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.pinecone.io"
+        return httpx.Response(200, json={
+            "host": "test.svc.pinecone.io",
+            "dimension": 64,
+            "metric": "cosine",
+            "spec": {"serverless": {}},
+            "status": {"ready": True},
+            **index_changes,
+        })
+
+    client = PineconeClient(
+        "quickbasket-help", "test-pinecone-key", transport=httpx.MockTransport(describe_index)
+    )
+    try:
+        with pytest.raises(RuntimeError, match=message):
+            client.check_dimension(64)
+    finally:
+        client.close()
+
+
+def test_P3_rag_check_prints_embedding_length_and_pinecone_ok(monkeypatch, capsys):
+    """P3: the rag check prints the vector length and verifies the Pinecone index."""
     import copilot.config as config
-    from tests.fakes import fake_embeddings, memory_qdrant
+    from tests.fakes import fake_embeddings, memory_pinecone
 
     monkeypatch.setattr(config, "get_embeddings", fake_embeddings)
-    monkeypatch.setattr(config, "get_vector_client", memory_qdrant)
+    monkeypatch.setattr(config, "get_vector_client", memory_pinecone)
     config._check_rag()
 
     output = capsys.readouterr().out
     assert "Embedding length: 64" in output
-    assert "Qdrant OK" in output
+    assert "Pinecone OK" in output
