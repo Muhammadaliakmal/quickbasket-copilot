@@ -1,0 +1,227 @@
+[
+  {
+    "customer_id": "C-101",
+    "name": "Ayesha Siddiqui",
+    "phone": "0300-1234567",
+    "area": "Gulshan-e-Iqbal",
+    "order_ids": [
+      "QB-1001"
+    ]
+  },
+  {
+    "customer_id": "C-102",
+    "name": "Bilal Ahmed",
+    "phone": "0373-1345678",
+    "area": "North Nazimabad",
+    "order_ids": [
+      "QB-1002"
+    ]
+  },
+  {
+    "customer_id": "C-103",
+    "name": "Sana Tariq",
+    "phone": "0346-1456789",
+    "area": "Clifton",
+    "order_ids": [
+      "QB-1003"
+    ]
+  },
+  {
+    "customer_id": "C-104",
+    "name": "Usman Ghani",
+    "phone": "0319-1567900",
+    "area": "PECHS",
+    "order_ids": [
+      "QB-1004"
+    ]
+  },
+  {
+    "customer_id": "C-105",
+    "name": "Hina Baig",
+    "phone": "0382-1679011",
+    "area": "Gulistan-e-Jauhar",
+    "order_ids": [
+      "QB-1005"
+    ]
+  },
+  {
+    "customer_id": "C-106",
+    "name": "Faraz Qureshi",
+    "phone": "0355-1790122",
+    "area": "Malir",
+    "order_ids": [
+      "QB-1006"
+    ]
+  },
+  {
+    "customer_id": "C-107",
+    "name": "Mehwish Ali",
+    "phone": "0328-1901233",
+    "area": "Korangi",
+    "order_ids": [
+      "QB-1007"
+    ]
+  },
+  {
+    "customer_id": "C-108",
+    "name": "Kamran Shah",
+    "phone": "0391-2012344",
+    "area": "DHA",
+    "order_ids": [
+      "QB-1008"
+    ]
+  },
+  {
+    "customer_id": "C-109",
+    "name": "Rabia Noor",
+    "phone": "0364-2123455",
+    "area": "Gulshan-e-Iqbal",
+    "order_ids": [
+      "QB-1009"
+    ]
+  },
+  {
+    "customer_id": "C-110",
+    "name": "Imran Saleem",
+    "phone": "0337-2234566",
+    "area": "North Nazimabad",
+    "order_ids": [
+      "QB-1010"
+    ]
+  },
+  {
+    "customer_id": "C-111",
+    "name": "Nida Hassan",
+    "phone": "0300-2345677",
+    "area": "Clifton",
+    "order_ids": [
+      "QB-1011"
+    ]
+  },
+  {
+    "customer_id": "C-112",
+    "name": "Zeeshan Malik",
+    "phone": "0373-2456788",
+    "area": "PECHS",
+    "order_ids": [
+      "QB-1012"
+    ]
+  },
+  {
+    "customer_id": "C-113",
+    "name": "Fatima Raza",
+    "phone": "0346-2567899",
+    "area": "Gulistan-e-Jauhar",
+    "order_ids": [
+      "QB-1013"
+    ]
+  },
+  {
+    "customer_id": "C-114",
+    "name": "Hamza Iqbal",
+    "phone": "0319-2679010",
+    "area": "Malir",
+    "order_ids": [
+      "QB-1014"
+    ]
+  },
+  {
+    "customer_id": "C-115",
+    "name": "Saba Javed",
+    "phone": "0382-2790121",
+    "area": "Korangi",
+    "order_ids": [
+      "QB-1015"
+    ]
+  },
+  {
+    "customer_id": "C-116",
+    "name": "Adnan Sheikh",
+    "phone": "0355-2901232",
+    "area": "DHA",
+    "order_ids": [
+      "QB-1016"
+    ]
+  },
+  {
+    "customer_id": "C-117",
+    "name": "Komal Aziz",
+    "phone": "0328-3012343",
+    "area": "Gulshan-e-Iqbal",
+    "order_ids": [
+      "QB-1017"
+    ]
+  },
+  {
+    "customer_id": "C-118",
+    "name": "Waqas Butt",
+    "phone": "0391-3123454",
+    "area": "North Nazimabad",
+    "order_ids": [
+      "QB-1018"
+    ]
+  },
+  {
+    "customer_id": "C-119",
+    "name": "Maryam Khan",
+    "phone": "0364-3234565",
+    "area": "Clifton",
+    "order_ids": [
+      "QB-1019"
+    ]
+  },
+  {
+    "customer_id": "C-120",
+    "name": "Asad Mirza",
+    "phone": "0337-3345676",
+    "area": "PECHS",
+    "order_ids": [
+      "QB-1020"
+    ]
+  },
+  {
+    "customer_id": "C-121",
+    "name": "Iqra Farooq",
+    "phone": "0300-3456787",
+    "area": "Gulistan-e-Jauhar",
+    "order_ids": [
+      "QB-1021"
+    ]
+  },
+  {
+    "customer_id": "C-122",
+    "name": "Junaid Akhtar",
+    "phone": "0373-3567898",
+    "area": "Malir",
+    "order_ids": [
+      "QB-1022"
+    ]
+  },
+  {
+    "customer_id": "C-123",
+    "name": "Laiba Yousuf",
+    "phone": "0346-3679009",
+    "area": "Korangi",
+    "order_ids": [
+      "QB-1023"
+    ]
+  },
+  {
+    "customer_id": "C-124",
+    "name": "Owais Hashmi",
+    "phone": "0319-3790120",
+    "area": "DHA",
+    "order_ids": [
+      "QB-1024"
+    ]
+  },
+  {
+    "customer_id": "C-125",
+    "name": "Tooba Rehman",
+    "phone": "0382-3901231",
+    "area": "Gulshan-e-Iqbal",
+    "order_ids": [
+      "QB-1025"
+    ]
+  }
+]

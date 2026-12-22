@@ -1,0 +1,20 @@
+{"id": "H01", "question": "How much is the delivery fee?", "expected_file": "03-delivery-times-and-fees.md"}
+{"id": "H02", "question": "Is delivery free for big orders?", "expected_file": "03-delivery-times-and-fees.md"}
+{"id": "H03", "question": "Do you deliver to Clifton?", "expected_file": "02-delivery-areas.md"}
+{"id": "H04", "question": "Can you deliver to Hawke's Bay?", "expected_file": "02-delivery-areas.md"}
+{"id": "H05", "question": "What time do riders deliver?", "expected_file": "03-delivery-times-and-fees.md"}
+{"id": "H06", "question": "Can I pay with JazzCash?", "expected_file": "06-payment-methods.md"}
+{"id": "H07", "question": "Do your riders take cards?", "expected_file": "06-payment-methods.md"}
+{"id": "H08", "question": "Can I return milk after 2 days?", "expected_file": "08-refund-time-limits.md"}
+{"id": "H09", "question": "Is changed mind allowed for electronics?", "expected_file": "08-refund-time-limits.md"}
+{"id": "H10", "question": "How long until my refund money reaches me?", "expected_file": "07-refund-policy.md"}
+{"id": "H11", "question": "Do you refund the delivery fee?", "expected_file": "07-refund-policy.md"}
+{"id": "H12", "question": "How do I cancel my order?", "expected_file": "05-cancel-or-change-an-order.md"}
+{"id": "H13", "question": "What does out_for_delivery mean?", "expected_file": "04-order-status.md"}
+{"id": "H14", "question": "My kettle sparked and smoked, what should I do?", "expected_file": "11-electronics-warranty.md"}
+{"id": "H15", "question": "How do I remove white limescale from my kettle?", "expected_file": "12-kettle-care.md"}
+{"id": "H16", "question": "What are your support hours?", "expected_file": "16-support-hours-and-contact.md"}
+{"id": "H17", "question": "How do I log in to the chat?", "expected_file": "14-account-and-login.md"}
+{"id": "H18", "question": "Can I use two promo codes on one order?", "expected_file": "15-promo-codes.md"}
+{"id": "H19", "question": "Refund kaise milta hai?", "expected_file": "19-aam-sawalat.md"}
+{"id": "H20", "question": "Do you take orders for an office party?", "expected_file": "18-office-and-bulk-orders.md"}

@@ -159,3 +159,149 @@ def test_S5_reply_text_joins_content_blocks():
     assert _reply_text("Hello") == "Hello"
     blocks = [{"type": "text", "text": "Hello"}, {"type": "text", "text": "team"}]
     assert _reply_text(blocks) == "Hello team"
+
+
+def _set_rag_env(monkeypatch, **overrides):
+    """Set a valid offline Phase 2 settings environment for embedding tests."""
+    values = {
+        "GOOGLE_API_KEY": "test-dummy-key",
+        "EMBEDDING_MODEL": "gemini-embedding-001",
+        "EMBEDDING_DIM": "768",
+        "QDRANT_URL": "",
+        "QDRANT_API_KEY": "",
+        "QDRANT_PATH": "qdrant_data",
+    }
+    values.update(overrides)
+    for name, value in values.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+def test_P3_get_embeddings_builds_gemini_model_from_settings(monkeypatch):
+    """P3/K3: get_embeddings reads EMBEDDING_MODEL/EMBEDDING_DIM from the
+    environment, sets output_dimensionality, and never sets task_type."""
+    from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
+    from copilot.config import get_embeddings
+
+    _set_rag_env(monkeypatch, EMBEDDING_DIM="384")
+    embeddings = get_embeddings()
+
+    assert isinstance(embeddings, GoogleGenerativeAIEmbeddings)
+    assert embeddings.model == "gemini-embedding-001"
+    assert embeddings.output_dimensionality == 384
+    assert embeddings.task_type is None
+
+
+def test_P3_get_embeddings_missing_settings_stop_clearly(monkeypatch):
+    """P3/G18: a missing key, model name or bad dimension names the setting."""
+    from copilot.config import get_embeddings
+
+    _set_rag_env(monkeypatch, EMBEDDING_MODEL=None)
+    with pytest.raises(RuntimeError, match="EMBEDDING_MODEL"):
+        get_embeddings()
+
+    _set_rag_env(monkeypatch, GOOGLE_API_KEY=None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GOOGLE_API_KEY"):
+        get_embeddings()
+
+    _set_rag_env(monkeypatch, EMBEDDING_DIM="many")
+    with pytest.raises(RuntimeError, match="EMBEDDING_DIM"):
+        get_embeddings()
+
+    _set_rag_env(monkeypatch, EMBEDDING_DIM="0")
+    with pytest.raises(RuntimeError, match="EMBEDDING_DIM"):
+        get_embeddings()
+
+
+def test_P3_get_vector_client_uses_local_folder_when_url_empty(monkeypatch, tmp_path):
+    """P3/K4: without QDRANT_URL the client opens the local QDRANT_PATH folder."""
+    from qdrant_client import QdrantClient
+
+    from copilot.config import get_vector_client
+
+    local_path = tmp_path / "qdrant_local"
+    _set_rag_env(monkeypatch, QDRANT_URL="", QDRANT_PATH=str(local_path))
+    client = get_vector_client()
+    try:
+        assert isinstance(client, QdrantClient)
+        assert client.get_collections().collections == []
+    finally:
+        client.close()
+    assert local_path.exists()
+
+
+def test_P3_get_vector_client_uses_cloud_url_and_key(monkeypatch):
+    """P3/K4/G18: a QDRANT_URL builds a cloud client with QDRANT_API_KEY."""
+    import copilot.config as config
+
+    calls = []
+
+    def recorder(**kwargs):
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(config, "QdrantClient", recorder)
+    _set_rag_env(
+        monkeypatch,
+        QDRANT_URL="https://example.cloud.qdrant.io:6333",
+        QDRANT_API_KEY="test-qdrant-key",
+    )
+    config.get_vector_client()
+
+    assert calls == [{
+        "url": "https://example.cloud.qdrant.io:6333",
+        "api_key": "test-qdrant-key",
+    }]
+
+
+def test_P4_fake_embeddings_are_deterministic_size_64():
+    """P4: fake_embeddings returns 64-number vectors, equal for equal text only."""
+    from langchain_core.embeddings import DeterministicFakeEmbedding
+
+    from tests.fakes import fake_embeddings
+
+    embeddings = fake_embeddings()
+    assert isinstance(embeddings, DeterministicFakeEmbedding)
+    assert embeddings.size == 64
+
+    first = embeddings.embed_query("Refund policy")
+    assert len(first) == 64
+    assert first == embeddings.embed_query("Refund policy")
+    assert first != embeddings.embed_query("Delivery areas")
+
+
+def test_P4_memory_qdrant_works_without_disk_or_cloud():
+    """P4: memory_qdrant returns a usable QdrantClient(":memory:")."""
+    from qdrant_client import QdrantClient
+    from qdrant_client.models import Distance, VectorParams
+
+    from tests.fakes import memory_qdrant
+
+    client = memory_qdrant()
+    try:
+        assert isinstance(client, QdrantClient)
+        client.create_collection(
+            collection_name="setup_check",
+            vectors_config=VectorParams(size=64, distance=Distance.COSINE),
+        )
+        assert client.collection_exists("setup_check")
+    finally:
+        client.close()
+
+
+def test_P3_rag_check_prints_embedding_length_and_qdrant_ok(monkeypatch, capsys):
+    """P3: the `rag` check prints the vector length and "Qdrant OK"."""
+    import copilot.config as config
+    from tests.fakes import fake_embeddings, memory_qdrant
+
+    monkeypatch.setattr(config, "get_embeddings", fake_embeddings)
+    monkeypatch.setattr(config, "get_vector_client", memory_qdrant)
+    config._check_rag()
+
+    output = capsys.readouterr().out
+    assert "Embedding length: 64" in output
+    assert "Qdrant OK" in output

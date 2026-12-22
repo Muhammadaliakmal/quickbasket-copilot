@@ -1,15 +1,20 @@
-"""Project settings (TECH-REQUIREMENTS S4-S5).
+"""Project settings (TECH-REQUIREMENTS S4-S5, Phase 2 P3).
 
 Everything comes from the environment (.env). This module is the ONLY place
-allowed to create a chat model; every other module receives its model from
-outside, so tests can pass the fake one (R29, contract section 4).
+allowed to create a chat model, an embedding model or a Qdrant client; every
+other module receives them from outside, so tests can pass fakes
+(R29, G18, contract section 4).
 """
 import os
+import sys
 
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
+from langchain_core.embeddings import Embeddings
 from langchain_core.messages import HumanMessage
 from langchain_core.rate_limiters import InMemoryRateLimiter
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from qdrant_client import QdrantClient
 
 # Read .env into the environment once, at import.
 # load_dotenv never overwrites variables already set, so tests can monkeypatch.
@@ -101,6 +106,104 @@ def get_model():
     )
 
 
+def _embedding_dim() -> int:
+    """Read EMBEDDING_DIM as a positive whole number (P3, K3).
+
+    Missing or invalid values stop with a clear error naming the setting, so
+    a typo never creates a collection with the wrong vector size.
+    """
+    raw = os.getenv("EMBEDDING_DIM", "").strip()
+    try:
+        dim = int(raw)
+    except ValueError:
+        dim = 0
+    if dim <= 0:
+        raise RuntimeError(
+            "EMBEDDING_DIM must be a positive whole number "
+            f"(got {raw!r}). Add EMBEDDING_DIM=768 to your .env file."
+        )
+    return dim
+
+
+class _FastEmbedEmbeddings(Embeddings):
+    """LangChain wrapper around fastembed's TextEmbedding (backup only, P3).
+
+    `fastembed` is not installed by default. It is imported lazily so the
+    normal Gemini path works without it; a lead must approve adding the
+    package before the backup model can be used.
+    """
+
+    def __init__(self, model_name: str) -> None:
+        """Load the FastEmbed model named after the `fastembed:` prefix."""
+        try:
+            from fastembed import TextEmbedding
+        except ImportError as exc:
+            raise RuntimeError(
+                "EMBEDDING_MODEL uses fastembed, but the fastembed package is "
+                "not installed. Ask your lead before adding it: uv add fastembed"
+            ) from exc
+        self._model = TextEmbedding(model_name=model_name)
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Embed help chunks; fastembed yields numpy arrays, the API wants lists."""
+        return [vector.tolist() for vector in self._model.embed(texts)]
+
+    def embed_query(self, text: str) -> list[float]:
+        """Embed one search question with fastembed's query prefix."""
+        return next(iter(self._model.query_embed(text))).tolist()
+
+
+def get_embeddings() -> Embeddings:
+    """Create the embedding model named in EMBEDDING_MODEL (P3, K3, G18).
+
+    `gemini-embedding-001` uses `GoogleGenerativeAIEmbeddings` with
+    `output_dimensionality=EMBEDDING_DIM`. `task_type` is never set: LangChain
+    already marks help pages as documents and search questions as queries.
+    A model name starting with `fastembed:` selects the backup adapter.
+
+    Returns:
+        A LangChain `Embeddings` object; constructing it makes no network call.
+
+    Raises:
+        RuntimeError: when a required setting is missing or invalid.
+    """
+    model_name = os.getenv("EMBEDDING_MODEL", "").strip()
+    if not model_name:
+        raise RuntimeError(
+            "EMBEDDING_MODEL is missing. Add EMBEDDING_MODEL=gemini-embedding-001 "
+            "to your .env file."
+        )
+    dim = _embedding_dim()
+    if model_name.startswith("fastembed:"):
+        return _FastEmbedEmbeddings(model_name.removeprefix("fastembed:"))
+    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "GOOGLE_API_KEY is missing. Add your free key from Google AI Studio "
+            "to your .env file."
+        )
+    # K3: never pass task_type; LangChain marks documents and queries correctly.
+    return GoogleGenerativeAIEmbeddings(
+        model=model_name,
+        google_api_key=api_key,
+        output_dimensionality=dim,
+    )
+
+
+def get_vector_client() -> QdrantClient:
+    """Create the Qdrant client from the settings (P3, K4, G18).
+
+    A non-empty QDRANT_URL selects Qdrant Cloud (with QDRANT_API_KEY). An empty
+    QDRANT_URL selects the local disk folder in QDRANT_PATH, used offline.
+    """
+    url = os.getenv("QDRANT_URL", "").strip()
+    if url:
+        api_key = os.getenv("QDRANT_API_KEY", "").strip() or None
+        return QdrantClient(url=url, api_key=api_key)
+    path = os.getenv("QDRANT_PATH", "").strip() or "qdrant_data"
+    return QdrantClient(path=path)
+
+
 def _reply_text(content: object) -> str:
     """Return the readable text of a model reply, joining content blocks (S5)."""
     if isinstance(content, str):
@@ -124,9 +227,25 @@ def _check_model() -> None:
     print(_reply_text(reply.content))
 
 
-if __name__ == "__main__":
+def _check_rag() -> None:
+    """P3: embed one short text and ping Qdrant, printing both checks."""
+    vector = get_embeddings().embed_query("QuickBasket help center check")
+    print(f"Embedding length: {len(vector)}")
+    client = get_vector_client()
     try:
-        _check_model()
-    except RuntimeError as exc:
+        client.get_collections()
+    finally:
+        client.close()
+    print("Qdrant OK")
+
+
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else "model"
+    try:
+        if command == "rag":
+            _check_rag()
+        else:
+            _check_model()
+    except Exception as exc:
         print(f"Configuration error: {exc}")
         raise SystemExit(1)

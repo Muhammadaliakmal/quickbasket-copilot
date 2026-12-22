@@ -9,10 +9,26 @@ structured output (used by the ticket triage bonus). It never uses the network.
 from typing import Any
 from uuid import uuid4
 
+from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
+from qdrant_client import QdrantClient
+
+
+def fake_embeddings() -> DeterministicFakeEmbedding:
+    """Return offline embeddings of size 64 for tests (P4, K3).
+
+    The same text always gets the same numbers, so searching the exact text
+    of a chunk finds it with a score near 1 and unrelated text scores low.
+    """
+    return DeterministicFakeEmbedding(size=64)
+
+
+def memory_qdrant() -> QdrantClient:
+    """Return an in-memory Qdrant client; tests never touch disk or cloud (P4, K4)."""
+    return QdrantClient(":memory:")
 
 
 def text(content: str) -> AIMessage:

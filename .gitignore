@@ -9,7 +9,15 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# Node and Next.js
+node_modules/
+.next/
+
 # Logs from running the copilot
 logs/
 
 .DS_Store
+
+# Phase 2 local storage
+db/
+qdrant_data/

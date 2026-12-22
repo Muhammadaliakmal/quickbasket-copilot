@@ -1,15 +1,23 @@
-"""Terminal commands for the QuickBasket support copilot (R27, R28, L8).
+"""Terminal commands for the QuickBasket support copilot (R27, R28, L8, K5, T11).
 
 Usage:
     uv run python -m copilot.cli chat            # talk to the copilot
     uv run python -m copilot.cli triage "text"   # triage one message (R19-R23)
     uv run python -m copilot.cli logs            # eight-count summary (L7)
     uv run python -m copilot.cli logs --last 20  # last 20 events, readable
+    uv run python -m copilot.cli rebuild-index   # rebuild the help index (K5)
+    uv run python -m copilot.cli staff tickets   # open tickets, urgent first (T11)
+    uv run python -m copilot.cli staff ticket T-0001
+    uv run python -m copilot.cli staff reply T-0001 "Your rider is on the way"
+    uv run python -m copilot.cli staff status T-0001 resolved
+    uv run python -m copilot.cli staff approve T-0001
+    uv run python -m copilot.cli staff reject T-0001 "reason"
 
 The chat model is created once by `copilot.config.get_model()` (R29) and
 passed into `build_agent`; nothing here hardcodes a model or a key.
 """
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -356,6 +364,197 @@ def _run_triage_command(message: str) -> int:
     return 0
 
 
+def _run_rebuild_index_command() -> int:
+    """K5: rebuild the Qdrant help index from the settings and print the counts.
+
+    Embeddings and the Qdrant client come from `copilot.config` (G18). A
+    missing setting or unreachable Qdrant prints a clear message and returns
+    1 instead of a traceback.
+    """
+    from copilot.config import get_embeddings, get_vector_client
+    from copilot.knowledge import build_index
+
+    try:
+        embeddings = get_embeddings()
+        client = get_vector_client()
+    except Exception as exc:
+        print(f"Configuration error: {exc}")
+        return 1
+
+    collection = os.getenv("QDRANT_COLLECTION", "").strip() or "quickbasket_help"
+    try:
+        result = build_index(client, embeddings, collection=collection)
+    except Exception as exc:
+        print(f"Could not rebuild the help index: {type(exc).__name__}: {exc}")
+        return 1
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+    print(f"Help index rebuilt: {result['pages']} pages, {result['chunks']} chunks.")
+    return 0
+
+
+_STAFF_USAGE = (
+    "Usage: python -m copilot.cli staff "
+    '{tickets | ticket T-0001 | reply T-0001 "text" | status T-0001 resolved | '
+    'approve T-0001 | reject T-0001 "reason"}'
+)
+
+
+def _print_ticket(ticket: dict[str, Any]) -> None:
+    """Print every T2 field of one ticket for staff (T2, T11)."""
+    for key in (
+        "ticket_id",
+        "customer_id",
+        "order_id",
+        "category",
+        "priority",
+        "status",
+        "reason",
+        "summary",
+        "chat_summary",
+        "created_at",
+        "updated_at",
+        "staff_reply",
+        "internal_note",
+        "sku",
+        "amount",
+        "refund_reason",
+    ):
+        if key not in ticket:
+            continue
+        value = ticket[key]
+        print(f"{key}: {'' if value is None else value}")
+
+
+def _run_staff_command(args: list[str]) -> int:
+    """Run one staff desk command against the SQLite ticket file (T11, T13).
+
+    The desk and store both open the DB_PATH file, so staff see the same
+    tickets and refunds as the customer backend. Status changes follow the T3
+    table, replies move a ticket to `waiting_on_customer`, and approving a
+    refund ticket re-checks every refund rule before paying (R14).
+    """
+    from copilot.tickets import (
+        TicketDesk,
+        approve_refund_ticket,
+        db_path_from_settings,
+        reject_refund_ticket,
+    )
+
+    if not args:
+        print(_STAFF_USAGE)
+        return 1
+    sub = args[0]
+    db_path = db_path_from_settings()
+    desk = TicketDesk(db_path=db_path)
+    try:
+        if sub == "tickets" and len(args) == 1:
+            tickets = desk.open_tickets()
+            if not tickets:
+                print("No open tickets.")
+                return 0
+            for ticket in tickets:
+                print(
+                    f"{ticket['ticket_id']} | {ticket['priority']} | "
+                    f"{ticket['status']} | {ticket['customer_id']} | "
+                    f"order {ticket['order_id'] or '-'} | {ticket['summary']}"
+                )
+            return 0
+
+        if sub == "ticket" and len(args) == 2:
+            ticket = desk.get(args[1])
+            if ticket is None:
+                print("Ticket not found.")
+                return 1
+            _print_ticket(ticket)
+            return 0
+
+        if sub == "reply" and len(args) >= 3:
+            ticket_id = args[1].strip().upper()
+            text = " ".join(args[2:]).strip()
+            result = desk.reply(ticket_id, text)
+            if not result.get("ok"):
+                print(f"Could not reply: {result.get('error', 'unknown error')}")
+                return 1
+            log_event(
+                DEFAULT_LOG_PATH,
+                "ticket_updated",
+                ticket_id=ticket_id,
+                status="waiting_on_customer",
+            )
+            print(f"Reply saved. Ticket {ticket_id} is waiting_on_customer.")
+            return 0
+
+        if sub == "status" and len(args) == 3:
+            ticket_id = args[1].strip().upper()
+            status = args[2].strip().lower()
+            result = desk.set_status(ticket_id, status)
+            if not result.get("ok"):
+                print(f"Could not change status: {result.get('error', 'unknown error')}")
+                return 1
+            log_event(
+                DEFAULT_LOG_PATH,
+                "ticket_updated",
+                ticket_id=ticket_id,
+                status=status,
+            )
+            print(f"Ticket {ticket_id} status changed to {status}.")
+            return 0
+
+        if sub == "approve" and len(args) == 2:
+            from copilot.store import Store
+
+            ticket_id = args[1].strip().upper()
+            store = Store(db_path=db_path)
+            try:
+                result = approve_refund_ticket(desk, store, ticket_id)
+            finally:
+                store.close()
+            if not result.get("ok"):
+                print(f"Refund not approved: {result.get('error', 'unknown error')}")
+                return 1
+            log_event(
+                DEFAULT_LOG_PATH,
+                "ticket_updated",
+                ticket_id=ticket_id,
+                status="resolved",
+            )
+            log_event(
+                DEFAULT_LOG_PATH,
+                "refund_paid",
+                refund_id=result["refund_id"],
+                amount=result["amount"],
+            )
+            print(
+                f"Refund {result['refund_id']} paid: Rs {result['amount']}. "
+                f"Ticket {ticket_id} is resolved."
+            )
+            return 0
+
+        if sub == "reject" and len(args) >= 3:
+            ticket_id = args[1].strip().upper()
+            reason = " ".join(args[2:]).strip()
+            result = reject_refund_ticket(desk, ticket_id, reason)
+            if not result.get("ok"):
+                print(f"Refund not rejected: {result.get('error', 'unknown error')}")
+                return 1
+            log_event(
+                DEFAULT_LOG_PATH,
+                "ticket_updated",
+                ticket_id=ticket_id,
+                status="resolved",
+            )
+            print(f"Ticket {ticket_id} rejected and resolved.")
+            return 0
+
+        print(_STAFF_USAGE)
+        return 1
+    finally:
+        desk.close()
+
+
 def _parse_last(rest: list[str]) -> tuple[int | None, int]:
     """Parse the options after `logs` (only `--last N`, N a positive integer).
 
@@ -382,7 +581,11 @@ def main(argv: list[str] | None = None) -> int:
     """Run a CLI command and return the exit code: 0 ok, 1 problem (R27, L8)."""
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help", "help"):
-        print("Usage: python -m copilot.cli {chat | triage \"message\" | logs [--last N]}")
+        print(
+            "Usage: python -m copilot.cli "
+            '{chat | triage "message" | logs [--last N] | rebuild-index | '
+            'staff tickets|ticket|reply|status|approve|reject}'
+        )
         return 0 if args else 1
 
     command = args[0]
@@ -403,8 +606,18 @@ def main(argv: list[str] | None = None) -> int:
             return code
         show_logs(DEFAULT_LOG_PATH, last=last)
         return 0
+    if command == "rebuild-index":
+        if len(args) > 1:
+            print("The rebuild-index command takes no options.")
+            return 1
+        return _run_rebuild_index_command()
+    if command == "staff":
+        return _run_staff_command(args[1:])
 
-    print(f"Unknown command {command!r}. Use: chat, triage \"message\", logs [--last N].")
+    print(
+        f"Unknown command {command!r}. "
+        'Use: chat, triage "message", logs [--last N], rebuild-index, staff.'
+    )
     return 1
 
 

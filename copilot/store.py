@@ -6,6 +6,7 @@ Each store instance keeps its own tickets and refunds — no globals (R18).
 """
 import json
 import re
+import sqlite3
 from datetime import date
 from pathlib import Path
 
@@ -111,13 +112,18 @@ class Store:
     two stores (or two tests) can never see each other's state.
     """
 
-    def __init__(self, data_dir: str = "data", today: str | None = None):
+    def __init__(self, data_dir: str = "data", today: str | None = None,
+                 db_path: str | Path | None = None):
         """Load orders and products from `data_dir`.
 
         Args:
             data_dir: folder holding `orders.json` and `products.json`.
             today: store date like `"2026-12-21"`; `None` uses `store_today()`
                 from the settings (the refund day counting of R11 uses it).
+            db_path: optional SQLite file for Phase 2 persistence (X3, R13).
+                With it, Phase 1 tickets and refunds are saved and loaded
+                again by a new `Store` using the same file. Without it,
+                everything stays in memory exactly as in Phase 1.
         """
         data_path = Path(data_dir)
         self._today = today if today is not None else store_today()
@@ -134,6 +140,122 @@ class Store:
         self._refunds: list[dict] = []
         self._next_ticket = 1
         self._next_refund = 1
+        self._db: sqlite3.Connection | None = None
+        self._db_path = str(db_path) if db_path is not None else None
+        if self._db_path is not None:
+            self._open_database(self._db_path)
+
+    def _open_database(self, db_path: str) -> None:
+        """Open the SQLite file and load this store's saved tickets and refunds (X3)."""
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(db_path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS store_refunds (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                refund_id TEXT NOT NULL UNIQUE,
+                order_id TEXT NOT NULL,
+                sku TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                amount INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS store_tickets (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id TEXT NOT NULL UNIQUE,
+                summary TEXT NOT NULL,
+                category TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                order_id TEXT
+            );
+            """
+        )
+        self._db.commit()
+        refund_rows = self._db.execute(
+            "SELECT refund_id, order_id, sku, reason, amount "
+            "FROM store_refunds ORDER BY seq"
+        ).fetchall()
+        self._refunds = [
+            {
+                "refund_id": row["refund_id"],
+                "order_id": row["order_id"],
+                "sku": row["sku"],
+                "reason": row["reason"],
+                "amount": row["amount"],
+            }
+            for row in refund_rows
+        ]
+        ticket_rows = self._db.execute(
+            "SELECT ticket_id, summary, category, priority, order_id "
+            "FROM store_tickets ORDER BY seq"
+        ).fetchall()
+        self._tickets = [
+            {
+                "ticket_id": row["ticket_id"],
+                "summary": row["summary"],
+                "category": row["category"],
+                "priority": row["priority"],
+                "order_id": row["order_id"],
+            }
+            for row in ticket_rows
+        ]
+        # X3/R13: continue the counters after the saved numbers, never reuse one.
+        self._next_refund = self._next_number([r["refund_id"] for r in self._refunds], "RF-")
+        self._next_ticket = self._next_number([t["ticket_id"] for t in self._tickets], "T-")
+
+    @staticmethod
+    def _next_number(ids: list[str], prefix: str) -> int:
+        """Return one more than the largest numeric suffix after `prefix`."""
+        highest = 0
+        for value in ids:
+            if value.startswith(prefix):
+                try:
+                    highest = max(highest, int(value[len(prefix):]))
+                except ValueError:
+                    continue
+        return highest + 1
+
+    def _save_refund(self, refund: dict) -> None:
+        """Persist one refund row when a database was configured (X3)."""
+        if self._db is None:
+            return
+        self._db.execute(
+            "INSERT INTO store_refunds (refund_id, order_id, sku, reason, amount) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                refund["refund_id"],
+                refund["order_id"],
+                refund["sku"],
+                refund["reason"],
+                refund["amount"],
+            ),
+        )
+        self._db.commit()
+
+    def _save_ticket(self, ticket: dict) -> None:
+        """Persist one Phase 1 ticket row when a database was configured (X3)."""
+        if self._db is None:
+            return
+        self._db.execute(
+            "INSERT INTO store_tickets "
+            "(ticket_id, summary, category, priority, order_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                ticket["ticket_id"],
+                ticket["summary"],
+                ticket["category"],
+                ticket["priority"],
+                ticket["order_id"],
+            ),
+        )
+        self._db.commit()
+
+    def close(self) -> None:
+        """Close the SQLite connection if one is open."""
+        if self._db is not None:
+            self._db.close()
+            self._db = None
 
     def get_order(self, order_id: str) -> dict | None:
         """Look up an order given in any form (`qb1001`, `QB 1001`, ...) (R1-R4).
@@ -329,6 +451,7 @@ class Store:
             "amount": verdict["amount"],  # R12: qty x price, no delivery fee
         }
         self._refunds.append(refund)
+        self._save_refund(refund)  # X3: survives a restart and keeps R13 working
         self._next_refund += 1
 
         return {"ok": True, "refund_id": refund["refund_id"],
@@ -387,6 +510,7 @@ class Store:
         }
         # Only a successful ticket advances the counter (refused = no number).
         self._tickets.append(ticket)
+        self._save_ticket(ticket)  # X3: Phase 1 tickets survive a restart too
         self._next_ticket += 1
         return {"ok": True, "ticket_id": ticket["ticket_id"]}
 
