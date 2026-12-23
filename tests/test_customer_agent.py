@@ -20,7 +20,6 @@ from copilot.customer_agent import (
 )
 from copilot.knowledge import HelpSearch, build_index, load_help_pages, split_pages
 from copilot.store import Store
-from copilot.tickets import TicketDesk
 from tests.fakes import (
     FakeChatModel,
     fake_embeddings,
@@ -111,7 +110,7 @@ def _api_client(
     search,
     customers,
     *,
-    desk=None,
+    desk,
     store=None,
     max_messages=None,
     frontend_origin=None,
@@ -120,7 +119,7 @@ def _api_client(
     app = create_app(
         model=model,
         store=store if store is not None else Store(),
-        desk=desk if desk is not None else TicketDesk(":memory:"),
+        desk=desk,
         search=search,
         customers=customers,
         log_path=tmp_path / "copilot.jsonl",
@@ -151,11 +150,11 @@ def test_A1_load_customers_and_check_login():
         load_customers("missing.json")
 
 
-def test_A4_exact_eight_tools_and_A5_instructions(search, customers, tmp_path):
+def test_A4_exact_eight_tools_and_A5_instructions(desk, search, customers, tmp_path):
     """A4/A5/G13: the agent binds exactly 8 tools and the right instructions."""
     model = FakeChatModel([text("Hello!")])
     agent = build_customer_agent(
-        model, Store(), TicketDesk(":memory:"), search, customers,
+        model, Store(), desk, search, customers,
         log_path=tmp_path / "log.jsonl",
     )
     chat_once(agent, "C-101", "chat-1", "Hi")
@@ -176,10 +175,9 @@ def test_A4_exact_eight_tools_and_A5_instructions(search, customers, tmp_path):
     assert "qb-secret-7731" in system
 
 
-def test_A3_A4_tools_read_customer_id_from_context_only(search, customers, tmp_path):
+def test_A3_A4_tools_read_customer_id_from_context_only(desk, search, customers, tmp_path):
     """A3/G14: a customer claiming another ID still gets only their own orders."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
     model = FakeChatModel([tool_call("get_my_orders", {}), text("Here they are.")])
     agent = build_customer_agent(model, store, desk, search, customers, log_path=log_path)
@@ -204,11 +202,10 @@ def test_A3_A4_tools_read_customer_id_from_context_only(search, customers, tmp_p
 
 
 def test_A7_get_order_only_own_and_same_answer_for_other_or_unknown(
-    search, customers, tmp_path
+    desk, search, customers, tmp_path
 ):
     """A7/G14: another customer's order and an unknown order get the same text."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
 
     own = _tool_call_result(
@@ -239,10 +236,9 @@ def test_A7_get_order_only_own_and_same_answer_for_other_or_unknown(
     assert "0300-1234567" not in other_for_101
 
 
-def test_A4_check_refund_and_find_products_tools(search, customers, tmp_path):
+def test_A4_check_refund_and_find_products_tools(desk, search, customers, tmp_path):
     """A4: check_refund works on own orders only; find_products returns R6 rows."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
     eligible = json.loads(_tool_call_result(
         search, store, desk, customers, log_path, "C-101", "check_refund",
@@ -278,7 +274,7 @@ def test_A4_check_refund_and_find_products_tools(search, customers, tmp_path):
     assert empty == "[]"
 
 
-def test_A6_chat_memory_is_per_customer_and_per_chat(search, customers, tmp_path):
+def test_A6_chat_memory_is_per_customer_and_per_chat(desk, search, customers, tmp_path):
     """A6: a chat remembers itself, but other chats/customers share nothing."""
     model = FakeChatModel([
         text("Hi A"),
@@ -287,7 +283,7 @@ def test_A6_chat_memory_is_per_customer_and_per_chat(search, customers, tmp_path
         text("Other customer reply"),
     ])
     agent = build_customer_agent(
-        model, Store(), TicketDesk(":memory:"), search, customers,
+        model, Store(), desk, search, customers,
         log_path=tmp_path / "log.jsonl",
     )
     chat_once(agent, "C-101", "chat-1", "My first message")
@@ -311,10 +307,9 @@ def test_A6_chat_memory_is_per_customer_and_per_chat(search, customers, tmp_path
     assert "Fresh chat" not in other_customer
 
 
-def test_T8_small_refund_is_paid_at_once_and_only_once(search, customers, tmp_path):
+def test_T8_small_refund_is_paid_at_once_and_only_once(desk, search, customers, tmp_path):
     """T8/R13: Rs 1,000 or less passes all rules and pays immediately, once."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
     replies = [
         tool_call("request_refund", {
@@ -358,10 +353,9 @@ def test_T8_small_refund_is_paid_at_once_and_only_once(search, customers, tmp_pa
     assert len(store.list_refunds()) == 1
 
 
-def test_T8_over_1000_becomes_ticket_and_pays_nothing(search, customers, tmp_path):
+def test_T8_over_1000_becomes_ticket_and_pays_nothing(desk, search, customers, tmp_path):
     """T8/X2: an eligible refund over Rs 1,000 becomes a refund ticket, unpaid."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
     model = FakeChatModel([
         tool_call("request_refund", {
@@ -396,10 +390,9 @@ def test_T8_over_1000_becomes_ticket_and_pays_nothing(search, customers, tmp_pat
     assert refund_ticket["amount"] == 2350
 
 
-def test_T8_refused_refund_creates_nothing(search, customers, tmp_path):
+def test_T8_refused_refund_creates_nothing(desk, search, customers, tmp_path):
     """T8: another customer's order and an undelivered order are refused."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
 
     other = json.loads(_tool_call_result(
@@ -420,11 +413,10 @@ def test_T8_refused_refund_creates_nothing(search, customers, tmp_path):
 
 
 def test_A4_create_ticket_validates_reason_summary_and_ownership(
-    search, customers, tmp_path
+    desk, search, customers, tmp_path
 ):
     """A4/T4/G14: AI reasons only, 1-200 summary, and orders must be owned."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
 
     created = json.loads(_tool_call_result(
@@ -480,11 +472,10 @@ def test_A4_create_ticket_validates_reason_summary_and_ownership(
 
 
 def test_A4_check_my_tickets_hides_internal_notes_and_other_customers(
-    search, customers, tmp_path
+    desk, search, customers, tmp_path
 ):
     """A4/T10: check_my_tickets returns only own 5-field tickets."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
     own = desk.create("C-101", "not_found", "My own ticket")
     desk.create("C-102", "not_found", "Other customer ticket")
@@ -511,7 +502,7 @@ def test_A4_check_my_tickets_hides_internal_notes_and_other_customers(
 
 
 def test_A9_chat_once_sources_and_ticket_come_from_this_turn(
-    search, customers, tmp_path
+    desk, search, customers, tmp_path
 ):
     """A9: sources and ticket are reported for this message's tool results only."""
     chunk = split_pages(load_help_pages())[0]
@@ -525,7 +516,7 @@ def test_A9_chat_once_sources_and_ticket_come_from_this_turn(
         text("Fourth plain answer."),
     ])
     agent = build_customer_agent(
-        model, Store(), TicketDesk(":memory:"), search, customers,
+        model, Store(), desk, search, customers,
         log_path=tmp_path / "log.jsonl",
     )
 
@@ -546,10 +537,9 @@ def test_A9_chat_once_sources_and_ticket_come_from_this_turn(
     assert fourth["sources"] == []
 
 
-def test_A5_search_help_reports_not_found_with_no_sources(search, customers, tmp_path):
+def test_A5_search_help_reports_not_found_with_no_sources(desk, search, customers, tmp_path):
     """A5/K7: a weak help search says not found and returns no sources."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
     model = FakeChatModel([
         tool_call("search_help", {"query": "zzzz qqqq xxxx unrelated"}),
@@ -570,11 +560,10 @@ def test_A5_search_help_reports_not_found_with_no_sources(search, customers, tmp
 
 
 def test_A1_A2_A8_A10_login_chat_tickets_logout_flow(
-    tmp_path, search, customers
+    desk, tmp_path, search, customers
 ):
     """A1/A2/A8/A10: login, token checks, chat, tickets and logout."""
     model = FakeChatModel([text("Hello from the customer assistant.")])
-    desk = TicketDesk(":memory:")
     store = Store()
     client = _api_client(tmp_path, model, search, customers, desk=desk, store=store)
     log_path = tmp_path / "copilot.jsonl"
@@ -646,7 +635,7 @@ def test_A1_A2_A8_A10_login_chat_tickets_logout_flow(
 
 
 def test_A8_customer_chat_returns_sources_from_help_search(
-    tmp_path, search, customers
+    desk, tmp_path, search, customers
 ):
     """A8/A9: the customer chat returns the source names used by search_help."""
     chunk = split_pages(load_help_pages())[0]
@@ -655,7 +644,7 @@ def test_A8_customer_chat_returns_sources_from_help_search(
         tool_call("search_help", {"query": chunk.page_content}),
         text(f"From: {source}\nQuickBasket delivers in Karachi."),
     ])
-    client = _api_client(tmp_path, model, search, customers)
+    client = _api_client(tmp_path, model, search, customers, desk=desk)
     token = client.post(
         "/api/login", json={"customer_id": "C-101", "last4": "4567"}
     ).json()["token"]
@@ -673,11 +662,10 @@ def test_A8_customer_chat_returns_sources_from_help_search(
 
 
 def test_T9_handover_ticket_is_created_before_the_agent_runs(
-    tmp_path, search, customers
+    desk, tmp_path, search, customers
 ):
     """T4/T9/A11: handover works even if the model breaks, and reply ends with 24h."""
     model = FakeChatModel([])  # the agent crash still must not lose the ticket
-    desk = TicketDesk(":memory:")
     client = _api_client(tmp_path, model, search, customers, desk=desk)
     token = client.post(
         "/api/login", json={"customer_id": "C-101", "last4": "4567"}
@@ -707,11 +695,10 @@ def test_T9_handover_ticket_is_created_before_the_agent_runs(
 
 
 def test_T9_over_1000_refund_reply_ends_with_ticket_and_24_hours(
-    tmp_path, search, customers
+    desk, tmp_path, search, customers
 ):
     """T8/T9: a refund ticket is returned in the chat JSON and reply ending."""
     store = Store()
-    desk = TicketDesk(":memory:")
     model = FakeChatModel([
         tool_call("request_refund", {
             "order_id": "QB-1001", "sku": "G-201", "reason": "damaged",
@@ -737,10 +724,9 @@ def test_T9_over_1000_refund_reply_ends_with_ticket_and_24_hours(
     assert desk.get("T-0001")["reason"] == "refund_review"
 
 
-def test_T8_small_refund_chat_has_no_ticket_and_pays_once(tmp_path, search, customers):
+def test_T8_small_refund_chat_has_no_ticket_and_pays_once(desk, tmp_path, search, customers):
     """T8/X2: a small refund through the API pays and returns no ticket."""
     store = Store()
-    desk = TicketDesk(":memory:")
     model = FakeChatModel([
         tool_call("request_refund", {
             "order_id": "QB-1001", "sku": "F-102", "reason": "damaged",
@@ -763,10 +749,10 @@ def test_T8_small_refund_chat_has_no_ticket_and_pays_once(tmp_path, search, cust
     assert desk.open_tickets() == []
 
 
-def test_A10_cors_allows_only_configured_frontend_origin(tmp_path, search, customers):
+def test_A10_cors_allows_only_configured_frontend_origin(desk, tmp_path, search, customers):
     """A10: only the configured website origin may call the backend from a browser."""
     client = _api_client(
-        tmp_path, FakeChatModel([]), search, customers,
+        tmp_path, FakeChatModel([]), search, customers, desk=desk,
         frontend_origin="https://chat.quickbasket.example",
     )
     allowed_headers = {
@@ -788,11 +774,10 @@ def test_A10_cors_allows_only_configured_frontend_origin(tmp_path, search, custo
 
 
 def test_A11_broken_help_search_apologises_and_creates_tool_error_ticket(
-    customers, tmp_path
+    desk, customers, tmp_path
 ):
     """A11/T4: a broken tool logs an error, creates a tool_error ticket, replies."""
     store = Store()
-    desk = TicketDesk(":memory:")
     log_path = tmp_path / "log.jsonl"
     model = FakeChatModel([
         tool_call("search_help", {"query": "refund policy"}),
@@ -816,10 +801,10 @@ def test_A11_broken_help_search_apologises_and_creates_tool_error_ticket(
     assert any(e["event"] == "ticket_created" and e["ticket_id"] == "T-0001" for e in events)
 
 
-def test_A11_api_never_crashes_when_the_agent_breaks(tmp_path, search, customers):
+def test_A11_api_never_crashes_when_the_agent_breaks(desk, tmp_path, search, customers):
     """A11/A8: an agent failure returns a polite apology, not a 500."""
     model = FakeChatModel([])  # the first model call raises
-    client = _api_client(tmp_path, model, search, customers)
+    client = _api_client(tmp_path, model, search, customers, desk=desk)
     token = client.post(
         "/api/login", json={"customer_id": "C-101", "last4": "4567"}
     ).json()["token"]
@@ -839,14 +824,14 @@ def test_A11_api_never_crashes_when_the_agent_breaks(tmp_path, search, customers
 
 
 def test_A12_customer_logs_mask_personal_data_and_never_hold_tokens(
-    tmp_path, search, customers
+    desk, tmp_path, search, customers
 ):
     """A12/G7/G18: logs carry customer_id, mask PII and never contain tokens."""
     model = FakeChatModel([
         tool_call("find_products", {"query": "milk for 0300-1234567"}),
         text("Call 0300-1234567 or email ayesha@example.com about your order."),
     ])
-    client = _api_client(tmp_path, model, search, customers)
+    client = _api_client(tmp_path, model, search, customers, desk=desk)
     log_path = tmp_path / "copilot.jsonl"
     token = client.post(
         "/api/login", json={"customer_id": "C-101", "last4": "4567"}

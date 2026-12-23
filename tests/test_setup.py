@@ -3,6 +3,7 @@
 These tests never touch the network and never need a real API key.
 """
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,8 @@ def test_S4_config_module_runs_real_check(monkeypatch, capsys):
     monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
     _set_model_env(monkeypatch, GOOGLE_API_KEY="")
     monkeypatch.setenv("GEMINI_API_KEY", "")
+    # Simulate a fresh `python -m` invocation after other tests import config.
+    monkeypatch.delitem(sys.modules, "copilot.config", raising=False)
     with pytest.raises(SystemExit) as stopped:
         runpy.run_module("copilot.config", run_name="__main__")
     assert stopped.value.code != 0

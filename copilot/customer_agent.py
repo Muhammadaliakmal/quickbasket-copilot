@@ -369,7 +369,7 @@ def _make_tools(
         return json.dumps(search.search(query), ensure_ascii=False)
 
     @tool
-    def get_my_orders(runtime: ToolRuntime) -> str:
+    def get_my_orders(runtime: ToolRuntime[CustomerContext, Any]) -> str:
         """List the signed-in customer's own orders.
 
         Returns a JSON list of `{order_id, placed_on, status, total}` for this
@@ -392,7 +392,7 @@ def _make_tools(
         return json.dumps(orders, ensure_ascii=False)
 
     @tool
-    def get_order(order_id: str, runtime: ToolRuntime) -> str:
+    def get_order(order_id: str, runtime: ToolRuntime[CustomerContext, Any]) -> str:
         """Look up one of the signed-in customer's own QuickBasket orders.
 
         Use this for questions about an order: status, dates, items, prices,
@@ -428,7 +428,7 @@ def _make_tools(
 
     @tool
     def check_refund(
-        order_id: str, sku: str, reason: str, runtime: ToolRuntime
+        order_id: str, sku: str, reason: str, runtime: ToolRuntime[CustomerContext, Any]
     ) -> str:
         """Check whether one item line of the customer's own order can be refunded.
 
@@ -456,7 +456,7 @@ def _make_tools(
 
     @tool
     def request_refund(
-        order_id: str, sku: str, reason: str, runtime: ToolRuntime
+        order_id: str, sku: str, reason: str, runtime: ToolRuntime[CustomerContext, Any]
     ) -> str:
         """Ask for a refund on one item line of the customer's own order (T8).
 
@@ -551,7 +551,7 @@ def _make_tools(
 
     @tool
     def create_ticket(
-        runtime: ToolRuntime,
+        runtime: ToolRuntime[CustomerContext, Any],
         summary: str,
         reason: str,
         order_id: str | None = None,
@@ -594,7 +594,7 @@ def _make_tools(
         return json.dumps(result, ensure_ascii=False)
 
     @tool
-    def check_my_tickets(runtime: ToolRuntime) -> str:
+    def check_my_tickets(runtime: ToolRuntime[CustomerContext, Any]) -> str:
         """List the signed-in customer's own tickets with status and staff reply.
 
         Never shows internal notes or another customer's tickets.
