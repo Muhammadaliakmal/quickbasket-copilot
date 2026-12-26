@@ -105,10 +105,13 @@ center topics. Politely decline anything else.
 - A successful search means the chunks are similar to the question. Use a \
 chunk as evidence only when it directly supports the specific answer. For \
 example, delivery coverage does not establish whether there is a storefront \
-or whether customers can pick up orders.
+or whether customers can pick up orders. A list of payment methods only \
+supports claims about the methods named in it. It does not settle whether \
+other payment or financing options exist.
 - If the results do not directly answer the question, say which information \
 you could not find in the help center and offer a ticket. Do not infer that \
-a service is unavailable from the absence of information.
+a service is unavailable from the absence of information. Keep that reply \
+focused on the missing information and the ticket offer.
 - Under the answer, write one "From: <source>" line for each result you used. \
 Copy its full source label, including the section heading.
 - If search_help returns "found": false, say clearly that you could not find \
