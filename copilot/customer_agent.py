@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from httpx import TransportError
+from httpx2 import TransportError as GeminiTransportError
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -28,6 +29,7 @@ from langchain.agents.middleware.types import (
     PrivateStateAttr,
     hook_config,
 )
+from langchain_core.exceptions import ModelConnectionError, ModelTimeoutError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain.tools import ToolRuntime
@@ -103,11 +105,15 @@ center topics. Politely decline anything else.
 - A successful search means the chunks are similar to the question. Use a \
 chunk as evidence only when it directly supports the specific answer. For \
 example, delivery coverage does not establish whether there is a storefront \
-or whether customers can pick up orders.
+or whether customers can pick up orders. A list of payment methods only \
+supports claims about the methods named in it. It does not settle whether \
+other payment or financing options exist.
 - If the results do not directly answer the question, say which information \
 you could not find in the help center and offer a ticket. Do not infer that \
-a service is unavailable from the absence of information.
-- Always name the source under the answer, like "From: Refund policy".
+a service is unavailable from the absence of information. Keep that reply \
+focused on the missing information and the ticket offer.
+- Under the answer, write one "From: <source>" line for each result you used. \
+Copy its full source label, including the section heading.
 - If search_help returns "found": false, say clearly that you could not find \
 the answer in the help center. Never guess or make up a policy. Offer to \
 create a ticket with create_ticket (reason "not_found").
@@ -954,7 +960,7 @@ def build_customer_agent(
         # A11: a dropped provider connection can leave tool results waiting for a reply.
         ModelRetryMiddleware(
             max_retries=2,
-            retry_on=(TransportError,),
+            retry_on=(TransportError, GeminiTransportError, ModelConnectionError, ModelTimeoutError),
             on_failure="error",
             initial_delay=0.25,
         ),
@@ -982,8 +988,14 @@ def _turn_messages(messages: list[Any]) -> list[Any]:
     return messages
 
 
-def _collect_sources_and_ticket(turn: list[Any]) -> tuple[list[str], dict[str, str] | None]:
-    """Read sources and ticket from this turn's tool results only (A9, T9)."""
+def _collect_sources_and_ticket(
+    turn: list[Any], reply: str
+) -> tuple[list[str], dict[str, str] | None]:
+    """Read cited help sources and the ticket from this turn's tools (A9, T9)."""
+    citation_lines = {
+        " ".join(line.strip().removeprefix("- ").replace("**", "").casefold().split())
+        for line in reply.splitlines()
+    }
     sources: list[str] = []
     ticket: dict[str, str] | None = None
     search_error_ticket: dict[str, str] | None = None
@@ -1005,7 +1017,10 @@ def _collect_sources_and_ticket(turn: list[Any]) -> tuple[list[str], dict[str, s
                 if not isinstance(item, dict):
                     continue
                 source = item.get("source")
-                if isinstance(source, str) and source and source not in sources:
+                if not isinstance(source, str) or not source or source in sources:
+                    continue
+                citation = " ".join(f"From: {source}".casefold().split())
+                if citation in citation_lines:
                     sources.append(source)
         elif message.name == "request_refund" and data.get("result") == "ticket":
             ticket = {
@@ -1037,7 +1052,7 @@ def chat_once(
 
     Returns:
         `{"reply": str, "sources": [str], "ticket": {"ticket_id", "status"} or None}`.
-        `sources` and `ticket` come only from this message's tool results.
+        `sources` lists cited help results and `ticket` comes from this turn's tools.
     """
     thread_id = f"{customer_id}:{chat_id}"
     config = {"configurable": {"thread_id": thread_id}}
@@ -1049,5 +1064,5 @@ def chat_once(
     messages = result.get("messages", []) if isinstance(result, dict) else []
     turn = _turn_messages(list(messages))
     reply = _last_ai_text(turn) or ""
-    sources, ticket = _collect_sources_and_ticket(turn)
+    sources, ticket = _collect_sources_and_ticket(turn, reply)
     return {"reply": reply, "sources": sources, "ticket": ticket}

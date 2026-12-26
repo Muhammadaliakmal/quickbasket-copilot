@@ -10,6 +10,7 @@ from contextlib import closing
 import pytest
 from fastapi.testclient import TestClient
 from httpx import ReadError
+from httpx2 import ReadError as GeminiReadError
 from langchain_core.messages import HumanMessage, ToolMessage
 
 from copilot.api import create_app
@@ -637,28 +638,43 @@ def test_A1_A2_A8_A10_login_chat_tickets_logout_flow(
 
 
 def test_A8_customer_chat_returns_sources_from_help_search(
-    desk, tmp_path, search, customers
+    desk, tmp_path, customers
 ):
-    """A8/A9: the customer chat returns the source names used by search_help."""
-    chunk = split_pages(load_help_pages())[0]
-    source = chunk.metadata["source"]
+    """A8/A9: only sources cited in the answer and returned by search are shown."""
+    source = "Delivery times and fees › Delivery fee"
+    unrelated_source = "Promo codes › Using a promo code"
+
+    class DeliverySearch:
+        """Return one supporting result and one unrelated search result."""
+
+        def search(self, query: str) -> dict:
+            """Return the matching delivery section and a secondary result."""
+            return {
+                "found": True,
+                "results": [
+                    {"source": source, "text": "The delivery fee is Rs 150."},
+                    {"source": unrelated_source, "text": "Use one promo code."},
+                ],
+                "error": None,
+            }
+
     model = FakeChatModel([
-        tool_call("search_help", {"query": chunk.page_content}),
-        text(f"From: {source}\nQuickBasket delivers in Karachi."),
+        tool_call("search_help", {"query": "delivery fee"}),
+        text(f"The delivery fee is Rs 150.\n\n**From:** {source}\nFrom: Unknown page"),
     ])
-    client = _api_client(tmp_path, model, search, customers, desk=desk)
+    client = _api_client(tmp_path, model, DeliverySearch(), customers, desk=desk)
     token = client.post(
         "/api/login", json={"customer_id": "C-101", "last4": "4567"}
     ).json()["token"]
     response = client.post(
         "/api/chat",
-        json={"chat_id": "chat-1", "message": "What is QuickBasket?"},
+        json={"chat_id": "chat-1", "message": "How much is delivery?"},
         headers={"Authorization": f"Bearer {token}"},
     )
     assert response.status_code == 200
     payload = response.json()
     assert payload["chat_id"] == "chat-1"
-    assert source in payload["sources"]
+    assert payload["sources"] == [source]
     assert payload["ticket"] is None
     assert source in payload["reply"]
 
@@ -726,9 +742,13 @@ def test_T9_over_1000_refund_reply_ends_with_ticket_and_24_hours(
     assert desk.get("T-0001")["reason"] == "refund_review"
 
 
-@pytest.mark.parametrize("transport_failures", [(), (ReadError("Connection dropped"),)])
+@pytest.mark.parametrize("transport_failures", [
+    (),
+    (ReadError("Connection dropped"),),
+    (GeminiReadError("Connection dropped"),),
+])
 def test_T8_small_refund_chat_has_no_ticket_and_pays_once(
-    desk, tmp_path, search, customers, transport_failures: tuple[ReadError, ...],
+    desk, tmp_path, search, customers, transport_failures: tuple[Exception, ...],
 ) -> None:
     """T8/A11: a small refund runs once, even if the final model step needs a retry."""
     store = Store()
@@ -762,8 +782,13 @@ def test_T8_small_refund_chat_has_no_ticket_and_pays_once(
     assert desk.open_tickets() == []
 
 
-def test_A10_cors_allows_only_configured_frontend_origin(desk, tmp_path, search, customers):
+def test_A10_cors_allows_only_configured_frontend_origin(
+    desk, tmp_path, search, customers, monkeypatch,
+):
     """A10: only the configured website origin may call the backend from a browser."""
+    legacy = "https://legacy-staff.quickbasket.example"
+    monkeypatch.setenv("FRONTEND_ORIGINS", "https://staff.quickbasket.example")
+    monkeypatch.setenv("EXTRA_FRONTEND_ORIGINS", legacy)
     client = _api_client(
         tmp_path, FakeChatModel([]), search, customers, desk=desk,
         frontend_origin="https://chat.quickbasket.example",
@@ -778,12 +803,48 @@ def test_A10_cors_allows_only_configured_frontend_origin(desk, tmp_path, search,
     assert allowed.headers["access-control-allow-origin"] == (
         "https://chat.quickbasket.example"
     )
+    for origin in (legacy, "https://staff.quickbasket.example"):
+        response = client.options("/api/chat", headers={**allowed_headers, "Origin": origin})
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == origin
     evil = client.options(
         "/api/chat",
         headers={**allowed_headers, "Origin": "https://evil.example"},
     )
     assert evil.status_code == 400
     assert "access-control-allow-origin" not in evil.headers
+
+
+def test_X3_customer_ticket_and_refund_survive_api_restart(tmp_path, monkeypatch, search):
+    """X3/T1: two app instances share the configured database across shutdown."""
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "persistent" / "quickbasket.db"))
+    model = FakeChatModel([
+        text("Our team can help."),
+        tool_call("request_refund", {"order_id": "QB-1001", "sku": "F-102", "reason": "damaged"}),
+        text("The refund was paid."),
+    ])
+    options = {"search": search, "log_path": tmp_path / "copilot.jsonl", "require_auth": False}
+    with TestClient(create_app(model=model, **options)) as client:
+        login = client.post("/api/login", json={"customer_id": "C-101", "last4": "4567"})
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+        ticket = client.post("/api/chat", headers=headers, json={
+            "chat_id": "ticket-chat", "message": "I want to talk to a person.",
+        })
+        assert ticket.json()["ticket"]["ticket_id"] == "T-0001"
+        refund = client.post("/api/chat", headers=headers, json={
+            "chat_id": "refund-chat", "message": "Please refund my damaged milk.",
+        })
+        assert refund.json()["reply"] == "The refund was paid."
+        assert client.get("/api/staff/overview").json()["refunds"][0]["refund_id"] == "RF-0001"
+
+    with TestClient(create_app(**options)) as restarted:
+        assert restarted.get("/api/tickets", headers=headers).status_code == 401
+        login = restarted.post("/api/login", json={"customer_id": "C-101", "last4": "4567"})
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+        tickets = restarted.get("/api/tickets", headers=headers).json()["tickets"]
+        assert [ticket["ticket_id"] for ticket in tickets] == ["T-0001"]
+        refunds = restarted.get("/api/staff/overview").json()["refunds"]
+        assert [refund["refund_id"] for refund in refunds] == ["RF-0001"]
 
 
 def test_A11_broken_help_search_apologises_and_creates_tool_error_ticket(

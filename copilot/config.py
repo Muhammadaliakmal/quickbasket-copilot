@@ -24,6 +24,8 @@ load_dotenv()
 # S4: a few retries for short network hiccups. The temperature is never set:
 # Google advises keeping Gemini 3 models at their default (1.0).
 _MAX_RETRIES = 3
+# R28: bound each provider request so a stalled connection can recover.
+_MODEL_TIMEOUT_SECONDS = 20
 # S4: REQUESTS_PER_MINUTE falls back to 6 when missing or blank.
 _DEFAULT_REQUESTS_PER_MINUTE = "6"
 
@@ -103,6 +105,7 @@ def get_model():
         model_name,
         api_key=api_key,
         max_retries=_MAX_RETRIES,
+        timeout=_MODEL_TIMEOUT_SECONDS,
         rate_limiter=limiter,
     )
 

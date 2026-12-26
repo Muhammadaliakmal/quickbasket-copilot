@@ -18,7 +18,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -109,12 +110,13 @@ def _allowed_origins(frontend_origin: str | None = None) -> list[str]:
 
     `FRONTEND_ORIGINS` keeps the Phase 1 staff frontend addresses, the
     Phase 2 `frontend_origin` argument or `FRONTEND_ORIGIN` setting adds the
-    customer website, and the defaults cover local development.
+    customer website, and `EXTRA_FRONTEND_ORIGINS` can add separate deployment aliases.
     """
     origins: list[str] = []
     for raw in (
         os.getenv("FRONTEND_ORIGINS", ""),
         os.getenv("FRONTEND_ORIGIN", ""),
+        os.getenv("EXTRA_FRONTEND_ORIGINS", ""),
         frontend_origin or "",
     ):
         for item in str(raw).split(","):
@@ -302,14 +304,6 @@ def create_app(
         token_verifier = None
 
     max_messages_value = _configured_max_messages(max_messages)
-    app = FastAPI(title="QuickBasket Customer Assistant API", version="0.2.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_allowed_origins(frontend_origin),
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
     runtime: dict[str, Any] = {
         "agent": None,
         "store": store,
@@ -325,6 +319,31 @@ def create_app(
         "message_times": {},
     }
     lock = threading.Lock()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Release the app's own SQLite and search clients on shutdown."""
+        try:
+            yield
+        finally:
+            if store is None and runtime["store"] is not None:
+                runtime["store"].close()
+                runtime["store"] = runtime["agent"] = runtime["customer_agent"] = None
+            if desk is None and runtime["desk"] is not None:
+                runtime["desk"].close()
+                runtime["desk"] = runtime["customer_agent"] = None
+            if search is None and runtime["search"] is not None:
+                runtime["search"].client.close()
+                runtime["search"] = runtime["customer_agent"] = None
+
+    app = FastAPI(title="QuickBasket Customer Assistant API", version="0.2.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins(frontend_origin),
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     def current_staff(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         """Require a valid Clerk bearer token on protected API routes."""
