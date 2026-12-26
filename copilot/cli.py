@@ -17,9 +17,11 @@ The chat model is created once by `copilot.config.get_model()` (R29) and
 passed into `build_agent`; nothing here hardcodes a model or a key.
 """
 import json
+import io
 import os
 import sys
 import uuid
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -428,7 +430,9 @@ def _print_ticket(ticket: dict[str, Any]) -> None:
         print(f"{key}: {'' if value is None else value}")
 
 
-def _run_staff_command(args: list[str]) -> int:
+def _run_staff_command(
+    args: list[str], *, db_path: str | Path | None = None, log_path: str | Path = DEFAULT_LOG_PATH,
+) -> int:
     """Run one staff desk command against the SQLite ticket file (T11, T13).
 
     The desk and store both open the DB_PATH file, so staff see the same
@@ -447,7 +451,7 @@ def _run_staff_command(args: list[str]) -> int:
         print(_STAFF_USAGE)
         return 1
     sub = args[0]
-    db_path = db_path_from_settings()
+    db_path = db_path or db_path_from_settings()
     desk = TicketDesk(db_path=db_path)
     try:
         if sub == "tickets" and len(args) == 1:
@@ -479,7 +483,7 @@ def _run_staff_command(args: list[str]) -> int:
                 print(f"Could not reply: {result.get('error', 'unknown error')}")
                 return 1
             log_event(
-                DEFAULT_LOG_PATH,
+                log_path,
                 "ticket_updated",
                 ticket_id=ticket_id,
                 status="waiting_on_customer",
@@ -495,7 +499,7 @@ def _run_staff_command(args: list[str]) -> int:
                 print(f"Could not change status: {result.get('error', 'unknown error')}")
                 return 1
             log_event(
-                DEFAULT_LOG_PATH,
+                log_path,
                 "ticket_updated",
                 ticket_id=ticket_id,
                 status=status,
@@ -516,13 +520,13 @@ def _run_staff_command(args: list[str]) -> int:
                 print(f"Refund not approved: {result.get('error', 'unknown error')}")
                 return 1
             log_event(
-                DEFAULT_LOG_PATH,
+                log_path,
                 "ticket_updated",
                 ticket_id=ticket_id,
                 status="resolved",
             )
             log_event(
-                DEFAULT_LOG_PATH,
+                log_path,
                 "refund_paid",
                 refund_id=result["refund_id"],
                 amount=result["amount"],
@@ -541,7 +545,7 @@ def _run_staff_command(args: list[str]) -> int:
                 print(f"Refund not rejected: {result.get('error', 'unknown error')}")
                 return 1
             log_event(
-                DEFAULT_LOG_PATH,
+                log_path,
                 "ticket_updated",
                 ticket_id=ticket_id,
                 status="resolved",
@@ -575,6 +579,29 @@ def _parse_last(rest: list[str]) -> tuple[int | None, int]:
         return None, 1
     print("Usage: python -m copilot.cli logs [--last N]  (N is a positive whole number).")
     return None, 1
+
+
+def _run_configured_staff_command(args: list[str]) -> int:
+    """Point terminal staff commands at the same hosted workspace as the API."""
+    from copilot.hosted_state import StateUnavailable, commit, configured_blob_state, unpack
+
+    try:
+        blob = configured_blob_state()
+        if blob is None:
+            return _run_staff_command(args, log_path=DEFAULT_LOG_PATH)
+        with blob.client:
+            snapshot = blob.load()
+            with unpack(snapshot) as files:
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    code = _run_staff_command(args, db_path=files.database, log_path=files.log)
+                if code == 0 and args[0] in {"reply", "status", "approve", "reject"}:
+                    commit(blob, snapshot, files)
+                print(output.getvalue(), end="")
+                return code
+    except StateUnavailable as exc:
+        print(str(exc))
+        return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -612,7 +639,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return _run_rebuild_index_command()
     if command == "staff":
-        return _run_staff_command(args[1:])
+        return _run_configured_staff_command(args[1:])
 
     print(
         f"Unknown command {command!r}. "

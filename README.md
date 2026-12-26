@@ -45,9 +45,11 @@ uv run python -m copilot.cli rebuild-index
 
 Run the rebuild again when pages in `data/help` change. Search reads the latest published revision, and Pinecone retains earlier revisions in the configured namespace. For a hosted backend, use the same Pinecone index and namespace as the rebuild command. Keep the Pinecone key in the backend environment.
 
-For a temporary Phase 2 demo on Vercel, configure the backend from `.env.example` and set `DB_PATH=/tmp/quickbasket.db`. Set `FRONTEND_ORIGIN` to the customer website, `FRONTEND_ORIGINS` to the staff frontend, and `CLERK_ISSUER` to the staff issuer. `EXTRA_FRONTEND_ORIGINS` accepts additional exact origins as a comma-separated list for secondary deployment URLs. Populate the Pinecone index before serving traffic. Deploy `web/` separately with `BACKEND_URL` set to the backend's HTTPS origin. Next.js proxies `/api/*` on the server.
+For Phase 2 on Vercel, connect a private Blob store to the FastAPI project with a backend-only `BLOB_READ_WRITE_TOKEN`. Set `QUICKBASKET_STATE_BLOB` to a distinct archive path for each deployment environment that should have its own data. The backend stores the SQLite ledger and chat checkpoints, hashed customer sessions, and masked logs in that private archive. A conditional write protects tickets and refunds from concurrent overwrites and returns HTTP 409 if another request saved first. Keep this configuration server-side and use a separate archive path when testing writes.
 
-For durable Phase 2 storage, deploy the Dockerfile on a host with a persistent volume. Mount the volume at `/app/db`, where the container uses `/app/db/quickbasket.db`, and run one backend instance with one worker. Point both frontends at that service. For example, the following commands use a named volume on a Docker host:
+Set `FRONTEND_ORIGIN` to the customer website, `FRONTEND_ORIGINS` to the staff frontend, and `CLERK_ISSUER` to the staff issuer. `EXTRA_FRONTEND_ORIGINS` accepts additional exact origins as a comma-separated list for secondary deployment URLs. Set `CUSTOMER_CHAT_URL` to link the bare backend URL to the customer website. Populate the Pinecone index before serving traffic. Deploy `web/` separately with `BACKEND_URL` set to the backend's HTTPS origin. Next.js proxies `/api/*` on the server.
+
+To run Phase 2 with a directly mounted SQLite file, deploy the Dockerfile on a host with a persistent volume. Mount the volume at `/app/db`, where the container uses `/app/db/quickbasket.db`, and run one backend instance with one worker. Point both frontends at that service. For example, the following commands use a named volume on a Docker host:
 
 ```powershell
 docker build --build-arg VITE_CLERK_PUBLISHABLE_KEY=pk_test_example -t quickbasket .
@@ -74,6 +76,8 @@ uv run python -m copilot.cli staff status T-0001 resolved
 uv run python -m copilot.cli staff approve T-0001
 uv run python -m copilot.cli staff reject T-0001 "Refund window has passed"
 ```
+
+For the hosted staff desk, set `QUICKBASKET_STATE_BLOB` and supply the private Blob credential to the terminal from the backend's environment. The same `staff` commands then read and update the hosted SQLite records.
 
 Run `uv run python -m evals.run_phase2` after building the index. This uses
 the configured live services and writes scores and reply excerpts to

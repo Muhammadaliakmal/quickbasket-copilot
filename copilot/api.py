@@ -11,8 +11,10 @@ Pinecone and SQLite are built lazily through the settings or injected as fakes
 Run the Phase 2 backend with:
     uv run uvicorn copilot.api:create_app --factory --reload
 """
+import json
 import os
 import secrets
+import sqlite3
 import tempfile
 import threading
 import time
@@ -20,11 +22,13 @@ import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage
 from langgraph.types import Command
@@ -32,6 +36,7 @@ from pydantic import BaseModel, Field
 
 from copilot.auth import AuthError, build_clerk_verifier
 from copilot.cli import DEFAULT_LOG_PATH, format_log_line
+from copilot.hosted_state import HostedRequests, StateFiles, configured_blob_state
 from copilot.logs import log_event, summarize_logs
 from copilot.safety import mask_pii
 
@@ -258,6 +263,8 @@ def create_app(
     static_dir: str | Path | None = None,
     token_verifier: Callable[[str], dict[str, Any]] | None = None,
     require_auth: bool | None = None,
+    *,
+    _state_files: StateFiles | None = None,
 ) -> FastAPI:
     """Build the FastAPI app around one staff API and one customer assistant.
 
@@ -288,7 +295,9 @@ def create_app(
         require_auth: explicitly turn staff bearer auth on or off; `None`
             enables it when `CLERK_ISSUER` is set or a `token_verifier` is passed.
     """
-    if log_path is None:
+    if _state_files is not None:
+        log_path = _state_files.log
+    elif log_path is None:
         log_path = DEFAULT_LOG_PATH
     if os.getenv("VERCEL") == "1" and Path(log_path) == Path(DEFAULT_LOG_PATH):
         # Vercel mounts the application bundle read-only.
@@ -312,13 +321,30 @@ def create_app(
         "desk": desk,
         "search": search,
         "customers": customers,
-        # G15/G16 state: counted per customer ID, in memory, never logged.
         "sessions": {},
         "login_failures": {},
         "locked_until": {},
         "message_times": {},
     }
+    session_keys = ("sessions", "login_failures", "locked_until", "message_times")
+    if _state_files is not None and _state_files.sessions.is_file():
+        session_data = json.loads(_state_files.sessions.read_text(encoding="utf-8"))
+        runtime.update({key: session_data[key] for key in session_keys})
+        for key in ("login_failures", "message_times"):
+            runtime[key] = {customer: deque(times) for customer, times in runtime[key].items()}
     lock = threading.Lock()
+    checkpoint_connections: list[sqlite3.Connection] = []
+    database = _state_files.database if _state_files is not None else None
+
+    def checkpointer(*, customer: bool) -> Any:
+        """Create a request-scoped SQLite saver for hosted chat turns and approvals."""
+        if _state_files is None:
+            return None
+        from langgraph.checkpoint.sqlite import SqliteSaver
+
+        connection = sqlite3.connect(_state_files.checkpoint(customer=customer), check_same_thread=False)
+        checkpoint_connections.append(connection)
+        return SqliteSaver(connection)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -326,6 +352,8 @@ def create_app(
         try:
             yield
         finally:
+            for connection in checkpoint_connections:
+                connection.close()
             if store is None and runtime["store"] is not None:
                 runtime["store"].close()
                 runtime["store"] = runtime["agent"] = runtime["customer_agent"] = None
@@ -335,15 +363,13 @@ def create_app(
             if search is None and runtime["search"] is not None:
                 runtime["search"].client.close()
                 runtime["search"] = runtime["customer_agent"] = None
+            if _state_files is not None:
+                session_data = {key: runtime[key] for key in session_keys}
+                _state_files.sessions.write_text(
+                    json.dumps(session_data, default=list, sort_keys=True), encoding="utf-8"
+                )
 
     app = FastAPI(title="QuickBasket Customer Assistant API", version="0.2.0", lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_allowed_origins(frontend_origin),
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
     def current_staff(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         """Require a valid Clerk bearer token on protected API routes."""
@@ -370,7 +396,7 @@ def create_app(
         if runtime["store"] is None:
             from copilot.store import Store
 
-            runtime["store"] = Store(db_path=_db_path())
+            runtime["store"] = Store(db_path=database or _db_path())
         return runtime["store"]
 
     def ensure_agent() -> Any:
@@ -384,7 +410,8 @@ def create_app(
             from copilot.agent import build_agent
 
             runtime["agent"] = build_agent(
-                runtime["model"], active_store, log_path=log_path
+                runtime["model"], active_store, checkpointer=checkpointer(customer=False),
+                log_path=log_path,
             )
         return runtime["agent"]
 
@@ -393,7 +420,7 @@ def create_app(
         if runtime["desk"] is None:
             from copilot.tickets import TicketDesk
 
-            runtime["desk"] = TicketDesk(db_path=_db_path())
+            runtime["desk"] = TicketDesk(db_path=database or _db_path())
         return runtime["desk"]
 
     def ensure_customers() -> dict[str, dict[str, Any]]:
@@ -443,6 +470,7 @@ def create_app(
                 active_desk,
                 active_search,
                 active_customers,
+                checkpointer=checkpointer(customer=True),
                 log_path=log_path,
             )
         return runtime["customer_agent"]
@@ -453,7 +481,7 @@ def create_app(
         if token is None:
             raise HTTPException(status_code=401, detail="Sign in required.")
         with lock:
-            customer_id = runtime["sessions"].get(token)
+            customer_id = runtime["sessions"].get(sha256(token.encode()).hexdigest())
         if not customer_id:
             raise HTTPException(status_code=401, detail="Invalid or expired session.")
         return customer_id
@@ -572,7 +600,7 @@ def create_app(
                 runtime["login_failures"].pop(customer_id, None)
                 runtime["locked_until"].pop(customer_id, None)
                 token = secrets.token_urlsafe(32)
-                runtime["sessions"][token] = customer_id
+                runtime["sessions"][sha256(token.encode()).hexdigest()] = customer_id
                 name = str((active_customers.get(customer_id) or {}).get("name", ""))
             else:
                 failures = runtime["login_failures"].setdefault(customer_id, deque())
@@ -597,10 +625,12 @@ def create_app(
     @app.post("/api/logout")
     def logout(authorization: str | None = Header(default=None)) -> dict[str, bool]:
         """End a customer session so its token stops working (A2, A10)."""
-        require_customer(authorization)
         token = _bearer_token(authorization)
+        if token is None:
+            raise HTTPException(status_code=401, detail="Sign in required.")
         with lock:
-            runtime["sessions"].pop(token, None)
+            if runtime["sessions"].pop(sha256(token.encode()).hexdigest(), None) is None:
+                raise HTTPException(status_code=401, detail="Invalid or expired session.")
         return {"ok": True}
 
     @app.get("/api/tickets")
@@ -838,6 +868,31 @@ def create_app(
             StaticFiles(directory=resolved_static, html=True),
             name="frontend",
         )
+    elif os.getenv("CUSTOMER_CHAT_URL", "").strip():
+        customer_chat_url = os.environ["CUSTOMER_CHAT_URL"].strip()
+
+        @app.get("/", include_in_schema=False)
+        def customer_home() -> RedirectResponse:
+            """Send visitors on the API hostname to the customer website."""
+            return RedirectResponse(customer_chat_url)
+
+    if _state_files is None and (blob := configured_blob_state()) is not None:
+        def hosted_app(files: StateFiles) -> FastAPI:
+            """Bind the normal routes to the SQLite files for one invocation."""
+            return create_app(
+                model=model, store=store, desk=desk, search=search, customers=customers,
+                frontend_origin=frontend_origin, max_messages=max_messages, static_dir=static_dir,
+                token_verifier=token_verifier, require_auth=require_auth, _state_files=files,
+            )
+
+        app.add_middleware(HostedRequests, blob=blob, factory=hosted_app)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins(frontend_origin),
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     return app
 
 
