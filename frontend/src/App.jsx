@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { sendDecisions, sendMessage } from './api'
 import ApprovalCard from './components/ApprovalCard'
+import CustomerChatLink from './components/CustomerChatLink'
 import Message from './components/Message'
 import StaffPanel from './components/StaffPanel'
 import './App.css'
@@ -165,6 +166,7 @@ function App({ getToken = null, onSignOut = null }) {
               Sign out
             </button>
           )}
+          <CustomerChatLink />
         </div>
       </header>
 

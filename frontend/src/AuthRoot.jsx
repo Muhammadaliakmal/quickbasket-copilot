@@ -1,5 +1,6 @@
 import { ClerkProvider, SignIn, useAuth } from '@clerk/react'
 import App from './App.jsx'
+import CustomerChatLink from './components/CustomerChatLink'
 
 const CLERK_KEY = (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY || '').trim()
 
@@ -23,6 +24,7 @@ function ClerkGate() {
           </div>
           <h1>QuickBasket Copilot</h1>
           <p>Sign in with your staff account to open the support desk.</p>
+          <p><CustomerChatLink /></p>
           <SignIn routing="hash" />
         </div>
       </main>
