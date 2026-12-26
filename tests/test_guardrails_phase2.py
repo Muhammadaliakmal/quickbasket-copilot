@@ -536,7 +536,7 @@ def test_G18_no_keys_or_secrets_in_logs_replies_or_next_web_source(
         vector_client.close()
 
     assert response.status_code == 200
-    assert response.json()["reply"] == "I couldn't check the delivery fees right now."
+    assert response.json()["reply"].startswith("I couldn't check the delivery fees right now.")
     request, = requests
     assert request.url.host == "api.pinecone.io"
     assert request.headers["Api-Key"] == pinecone_key

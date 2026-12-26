@@ -169,8 +169,8 @@ class FakeChatModel(BaseChatModel):
     """Chat model that plays back scripted replies without any network call.
 
     `replies` is a list of `AIMessage` (use `text(...)` / `tool_call(...)`) or
-    plain strings; one item is consumed per model call, in order. Every call
-    is recorded in `seen` (a list of message lists) so tests can inspect the
+    plain strings or exceptions; one item is consumed per model call, in order.
+    Every call is recorded in `seen` (a list of message lists) so tests can inspect the
     exact instructions and history the model received. `bound_tools` records
     the tool names `create_agent` bound through `bind_tools`.
     """
@@ -201,6 +201,8 @@ class FakeChatModel(BaseChatModel):
         if not self.replies:
             raise RuntimeError("FakeChatModel has no scripted reply left")
         reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
         if isinstance(reply, str):
             reply = AIMessage(content=reply)
         return ChatResult(generations=[ChatGeneration(message=reply)])

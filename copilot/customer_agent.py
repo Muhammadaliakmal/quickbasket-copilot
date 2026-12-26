@@ -14,9 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from httpx import TransportError
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
+    ModelRetryMiddleware,
     ToolCallLimitMiddleware,
     ToolErrorMiddleware,
 )
@@ -98,11 +100,19 @@ center topics. Politely decline anything else.
 
 ## Answering help questions (A5, K1-K8)
 - Answer help questions ONLY from the results of the search_help tool.
+- A successful search means the chunks are similar to the question. Use a \
+chunk as evidence only when it directly supports the specific answer. For \
+example, delivery coverage does not establish whether there is a storefront \
+or whether customers can pick up orders.
+- If the results do not directly answer the question, say which information \
+you could not find in the help center and offer a ticket. Do not infer that \
+a service is unavailable from the absence of information.
 - Always name the source under the answer, like "From: Refund policy".
 - If search_help returns "found": false, say clearly that you could not find \
 the answer in the help center. Never guess or make up a policy. Offer to \
 create a ticket with create_ticket (reason "not_found").
-- If search_help returns an error, apologise briefly and offer a ticket.
+- If search_help returns an error, apologise briefly. The backend handles \
+the outage handover and appends the ticket details when available.
 
 ## Orders, products and refunds
 - Get every order fact (status, dates, items, prices, totals, delivery fee) \
@@ -355,7 +365,7 @@ def _make_tools(
     """
 
     @tool
-    def search_help(query: str) -> str:
+    def search_help(query: str, runtime: ToolRuntime[CustomerContext, Any]) -> str | ToolMessage:
         """Search the QuickBasket help center for an answer to a customer question.
 
         Use this for any policy, delivery, payment, refund or help question.
@@ -366,7 +376,25 @@ def _make_tools(
         Args:
             query: the customer's question or the key words to search for.
         """
-        return json.dumps(search.search(query), ensure_ascii=False)
+        result = search.search(query)
+        content = json.dumps(result, ensure_ascii=False)
+        if not result.get("error"):
+            return content
+
+        # K8/A11: HelpSearch reports outages in its JSON instead of raising.
+        # Preserve that contract and carry the confirmed ticket outside the model's text.
+        ticket = _record_customer_tool_error(
+            desk, model, customers, log_path, runtime.context.customer_id,
+            "search_help", str(result["error"]),
+            summary=_last_human_text(runtime.state.get("messages", [])),
+        )
+        return ToolMessage(
+            name="search_help",
+            tool_call_id=runtime.tool_call_id,
+            status="error",
+            content=content,
+            artifact=ticket,
+        )
 
     @tool
     def get_my_orders(runtime: ToolRuntime[CustomerContext, Any]) -> str:
@@ -824,6 +852,41 @@ class _RefundRequestLimitMiddleware(ToolCallLimitMiddleware):
         return result
 
 
+def _record_customer_tool_error(
+    desk: Any,
+    model: Any,
+    customers: dict[str, dict[str, Any]],
+    log_path: str | Path,
+    customer_id: str | None,
+    tool_name: str,
+    error: str,
+    *,
+    summary: str | None = None,
+) -> dict[str, str] | None:
+    """Log the tool failure and return a confirmed staff handover (A11, T4)."""
+    log_event(
+        log_path,
+        "error",
+        thread_id=_current_thread_id(),
+        customer_id=customer_id,
+        where=f"tool:{tool_name}",
+        error=error,
+    )
+    if not customer_id:
+        return None
+    try:
+        created = create_customer_ticket(
+            desk, model, log_path, customer_id, "tool_error",
+            summary or f"The {tool_name} tool failed for this customer.",
+            customers=customers,
+        )
+    except Exception:
+        return None
+    if not created.get("ok"):
+        return None
+    return {"ticket_id": created["ticket_id"], "status": created["status"]}
+
+
 def _make_customer_tool_error_handler(
     desk: Any,
     model: Any,
@@ -835,32 +898,11 @@ def _make_customer_tool_error_handler(
     def on_error(exc: Exception, request: Any) -> str:
         tool_name = request.tool_call["name"]
         customer_id = _runtime_customer_id(getattr(request, "runtime", None))
-        log_event(
-            log_path,
-            "error",
-            thread_id=_current_thread_id(),
-            customer_id=customer_id,
-            where=f"tool:{tool_name}",
-            error=f"{type(exc).__name__}: {exc}",
+        ticket = _record_customer_tool_error(
+            desk, model, customers, log_path, customer_id,
+            tool_name, f"{type(exc).__name__}: {exc}",
         )
-        ticket_note = ""
-        if customer_id:
-            try:
-                created = create_customer_ticket(
-                    desk,
-                    model,
-                    log_path,
-                    customer_id,
-                    "tool_error",
-                    f"The {tool_name} tool failed for this customer.",
-                    customers=customers,
-                )
-                if isinstance(created, dict) and created.get("ok"):
-                    ticket_note = (
-                        f" A ticket {created['ticket_id']} was created for our team."
-                    )
-            except Exception:
-                ticket_note = ""
+        ticket_note = f" A ticket {ticket['ticket_id']} was created for our team." if ticket else ""
         return (
             f"The {tool_name} tool failed with an internal error. Apologise to "
             "the customer briefly, say you could not complete that step, and "
@@ -895,7 +937,9 @@ def build_customer_agent(
     4. `_PoliteModelCallLimitMiddleware` — at most 8 model calls per run (G9).
     5. `_RefundRequestLimitMiddleware` — at most 2 `request_refund` calls per
        chat (G17).
-    6. `ToolErrorMiddleware` — tool failures become an apology and a ticket
+    6. `ModelRetryMiddleware` — retry transient transport failures within a
+       model step, without replaying tools or completed steps (A11).
+    7. `ToolErrorMiddleware` — tool failures become an apology and a ticket
        offer instead of a crash (A11, R28).
     """
     if checkpointer is None:
@@ -907,6 +951,13 @@ def build_customer_agent(
         _R5PIIMiddleware(),
         _PoliteModelCallLimitMiddleware(),
         _RefundRequestLimitMiddleware(),
+        # A11: a dropped provider connection can leave tool results waiting for a reply.
+        ModelRetryMiddleware(
+            max_retries=2,
+            retry_on=(TransportError,),
+            on_failure="error",
+            initial_delay=0.25,
+        ),
         ToolErrorMiddleware(
             on_error=_make_customer_tool_error_handler(
                 desk, model, customers, log_path
@@ -935,8 +986,13 @@ def _collect_sources_and_ticket(turn: list[Any]) -> tuple[list[str], dict[str, s
     """Read sources and ticket from this turn's tool results only (A9, T9)."""
     sources: list[str] = []
     ticket: dict[str, str] | None = None
+    search_error_ticket: dict[str, str] | None = None
     for message in turn:
         if not isinstance(message, ToolMessage):
+            continue
+        if message.name == "search_help" and message.status == "error":
+            if isinstance(message.artifact, dict):
+                search_error_ticket = message.artifact
             continue
         try:
             data = json.loads(_message_text(message))
@@ -961,7 +1017,7 @@ def _collect_sources_and_ticket(turn: list[Any]) -> tuple[list[str], dict[str, s
                 "ticket_id": str(data["ticket_id"]),
                 "status": str(data.get("status", "open")),
             }
-    return sources, ticket
+    return sources, ticket or search_error_ticket
 
 
 def chat_once(

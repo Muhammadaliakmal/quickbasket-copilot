@@ -5,9 +5,11 @@ All tests run offline with `FakeChatModel`, `fake_embeddings()`,
 no model key or network is needed.
 """
 import json
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ReadError
 from langchain_core.messages import HumanMessage, ToolMessage
 
 from copilot.api import create_app
@@ -724,13 +726,17 @@ def test_T9_over_1000_refund_reply_ends_with_ticket_and_24_hours(
     assert desk.get("T-0001")["reason"] == "refund_review"
 
 
-def test_T8_small_refund_chat_has_no_ticket_and_pays_once(desk, tmp_path, search, customers):
-    """T8/X2: a small refund through the API pays and returns no ticket."""
+@pytest.mark.parametrize("transport_failures", [(), (ReadError("Connection dropped"),)])
+def test_T8_small_refund_chat_has_no_ticket_and_pays_once(
+    desk, tmp_path, search, customers, transport_failures: tuple[ReadError, ...],
+) -> None:
+    """T8/A11: a small refund runs once, even if the final model step needs a retry."""
     store = Store()
     model = FakeChatModel([
         tool_call("request_refund", {
             "order_id": "QB-1001", "sku": "F-102", "reason": "damaged",
         }),
+        *transport_failures,
         text("Your refund RF-0001 for Rs 520 is paid."),
     ])
     client = _api_client(tmp_path, model, search, customers, desk=desk, store=store)
@@ -743,7 +749,14 @@ def test_T8_small_refund_chat_has_no_ticket_and_pays_once(desk, tmp_path, search
         headers={"Authorization": f"Bearer {token}"},
     ).json()
     assert payload["ticket"] is None
+    assert "RF-0001" in payload["reply"]
     assert "Our team replies within 24 hours." not in payload["reply"]
+    assert len(model.seen) == 2 + len(transport_failures)
+    refund_calls = [
+        entry for entry in _log_lines(tmp_path / "copilot.jsonl")
+        if entry["event"] == "tool_call" and entry["tool"] == "request_refund"
+    ]
+    assert len(refund_calls) == 1
     assert store.list_refunds()[0]["refund_id"] == "RF-0001"
     assert store.list_refunds()[0]["amount"] == 520
     assert desk.open_tickets() == []
@@ -799,6 +812,41 @@ def test_A11_broken_help_search_apologises_and_creates_tool_error_ticket(
         for e in events
     )
     assert any(e["event"] == "ticket_created" and e["ticket_id"] == "T-0001" for e in events)
+
+
+def test_T4_unavailable_help_index_reuses_ticket_in_api(desk, customers, tmp_path) -> None:
+    """K8/T4/T7: a reported search outage returns a real ticket and reuses it."""
+    question = "How can I pay for my order?"
+    model = FakeChatModel([
+        tool_call("search_help", {"query": question}), text("The help center is unavailable."),
+        tool_call("search_help", {"query": question}), text("The help center is still unavailable."),
+    ])
+    with closing(memory_pinecone()) as vector_client:
+        help_search = HelpSearch(vector_client, fake_embeddings())
+        client = _api_client(tmp_path, model, help_search, customers, desk=desk)
+        token = client.post(
+            "/api/login", json={"customer_id": "C-101", "last4": "4567"},
+        ).json()["token"]
+        for chat_id in ("first-chat", "second-chat"):
+            response = client.post(
+                "/api/chat", json={"chat_id": chat_id, "message": question},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["sources"] == []
+            assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+            assert payload["reply"].endswith("Our team replies within 24 hours.")
+
+    tickets = desk.open_tickets()
+    assert len(tickets) == 1
+    assert tickets[0]["reason"] == "tool_error"
+    assert tickets[0]["summary"] == question
+    failures = [
+        entry for entry in _log_lines(tmp_path / "copilot.jsonl")
+        if entry["event"] == "tool_call" and entry["tool"] == "search_help"
+    ]
+    assert [entry["ok"] for entry in failures] == [False, False]
 
 
 def test_A11_api_never_crashes_when_the_agent_breaks(desk, tmp_path, search, customers):
