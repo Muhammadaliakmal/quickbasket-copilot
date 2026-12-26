@@ -45,7 +45,19 @@ uv run python -m copilot.cli rebuild-index
 
 Run the rebuild again when pages in `data/help` change. Search reads the latest published revision, and Pinecone retains earlier revisions in the configured namespace. For a hosted backend, use the same Pinecone index and namespace as the rebuild command. Keep the Pinecone key in the backend environment.
 
-To deploy Phase 2 on Vercel, set these backend environment variables on the `quickbasket-copilot` project: `GOOGLE_API_KEY`, `MODEL`, `STORE_TODAY`, `REQUESTS_PER_MINUTE`, `EMBEDDING_MODEL`, `EMBEDDING_DIM`, `PINECONE_API_KEY`, `PINECONE_INDEX`, `PINECONE_NAMESPACE`, `MIN_SCORE`, `DB_PATH`, `MAX_MESSAGES_PER_10_MIN`, `FRONTEND_ORIGIN` (the customer web chat URL), and `FRONTEND_ORIGINS` (the staff UI URL) plus `CLERK_ISSUER` if staff sign-in is enabled. Vercel mounts the app read-only, so set `DB_PATH=/tmp/quickbasket.db` there. Populate the Pinecone index from `app/` with `uv run python -m copilot.cli rebuild-index` before serving traffic. Deploy `web/` as a separate Vercel project with `BACKEND_URL` pointing to the backend's HTTPS origin; `web/next.config.mjs` proxies `/api/*` so no keys reach the browser.
+For a temporary Phase 2 demo on Vercel, configure the backend from `.env.example` and set `DB_PATH=/tmp/quickbasket.db`. Set `FRONTEND_ORIGIN` to the customer website, `FRONTEND_ORIGINS` to the staff frontend, and `CLERK_ISSUER` to the staff issuer. `EXTRA_FRONTEND_ORIGINS` accepts additional exact origins as a comma-separated list for secondary deployment URLs. Populate the Pinecone index before serving traffic. Deploy `web/` separately with `BACKEND_URL` set to the backend's HTTPS origin. Next.js proxies `/api/*` on the server.
+
+For durable Phase 2 storage, deploy the Dockerfile on a host with a persistent volume. Mount the volume at `/app/db`, where the container uses `/app/db/quickbasket.db`, and run one backend instance with one worker. Point both frontends at that service. For example, the following commands use a named volume on a Docker host:
+
+```powershell
+docker build --build-arg VITE_CLERK_PUBLISHABLE_KEY=pk_test_example -t quickbasket .
+docker volume create quickbasket-db
+docker run --name quickbasket -p 8000:8000 --env-file .env `
+  --env DB_PATH=/app/db/quickbasket.db --mount source=quickbasket-db,target=/app/db quickbasket
+docker exec quickbasket .venv/bin/python -m copilot.cli staff tickets
+```
+
+Use your staff publishable key if exposing the built staff page. Reuse the same volume when replacing the container so existing tickets and refunds are available to the API and staff CLI.
 
 Start the API with `uv run uvicorn copilot.api:create_app --factory --port 8000`.
 In a second terminal, run `cd web`, `npm.cmd ci` and `npm.cmd run dev`, then

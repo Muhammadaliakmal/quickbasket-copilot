@@ -3,6 +3,7 @@
 .env
 .env.*
 logs
+db
 **/__pycache__
 **/.pytest_cache
 frontend/node_modules
